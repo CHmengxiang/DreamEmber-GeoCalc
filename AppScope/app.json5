@@ -4,7 +4,7 @@
     "vendor": "chmx",
     "versionCode": 1000134,
     "versionName": "1.5.4",
-    "buildVersion": "140",
+    "buildVersion": "141",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
   }
