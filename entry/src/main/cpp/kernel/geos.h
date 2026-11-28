@@ -264,6 +264,11 @@ public:
     // N6：非表达式定义的函数（Derivative 数值导数等）——置 alt 后所有求值走
     // 闭包（捕获源函数指针，源重定义后求值仍取最新定义），body 保持空
     std::function<double(double)> alt;
+    // 1.5.5 函数体引用（refs 模式定义）：数值对象（滑条随动，f(x)=a*x²）
+    // 与用户函数（复合，f(x)=2*g(x)）。evalAt 按现值/现定义解析；inputs
+    // 注册依赖指针（级联删除保护，与 GeoSurface::refDeps 同口径）
+    std::vector<std::pair<std::string, GeoNumeric *>> refDeps;
+    std::vector<std::pair<std::string, GeoFunction *>> fnDeps;
 
     // N6 批次⑤ 不等式（ineqOp≠0 时本对象是区域而非曲线）：
     // 1='<' 2='<=' 3='>' 4='>='（y op 表达式，区域在 op 指向侧）；
@@ -295,13 +300,8 @@ public:
     // 持久化复用 上游 <objColor alpha>（仅不等式元素写入；载入 alpha=0 视为旧版占位回默认）
     double fillAlpha = 0.10;
 
-    double evalAt(double x) const
-    {
-        if (alt) return alt(x);
-        // 156包 复函数：body 以 param=z 解析，实采样须把 z 绑到 x
-        //（Expr::eval(x) 的 param 槽是 0.0，直接用会恒得 f(0)）
-        return isCx ? body.eval(x, x) : body.eval(x);
-    }
+    // 1.5.5 实现移 geos.cpp（依赖 GeoNumeric 完型）
+    double evalAt(double x) const;
     bool definable() const { return alt != nullptr || !body.empty(); }
     // 156包 复函数标记：f(z)=… 定义（body 以 param=z 解析）。不绘图、
     // 不走实通道绘图/拾取；evalAt 经 Param→x 槽位仍可实采样（实系数
@@ -443,6 +443,51 @@ public:
     std::vector<std::pair<double, double>> points;
     std::vector<std::string> pointRefs;
     bool isPointList() const { return !points.empty(); }
+
+    // 1.5.5 嵌套列表：元素可为列表/矩阵（{M1, M2}、{1, {2,3}}，GGB 语义）。
+    // subs[k] 按元素序持子列表指针：标签子列表直引外部对象（inputs 注册
+    // 随动），字面子列表（{1,{2,3}} 的 {2,3}）在 ownSubs 持有（静态值，
+    // 不进构造列表）。subPos[k] = 第 k 个子列表之前已落入 values 的元素个
+    // 数（结构静态，构建期定型）；values = 自身数值元素 + 各子列表扁平值
+    // 按 subPos 位次拼接（统计/排序命令按扁平口径消费，GGB 同款摊平）。
+    // 点元素与子列表混排拒绝（GeoList 单容器口径）
+    std::vector<std::unique_ptr<GeoList>> ownSubs;
+    std::vector<GeoList *> subs;
+    std::vector<size_t> subPos;
+    bool isNested() const { return !subs.empty(); }
+
+    // 嵌套/矩阵/依随列表的深拷贝（CopyState 重定义保位用；calc 闭包可拷，
+    // 捕获的外部依赖指针由 inputs 注册保证不悬垂；ownSubs 递归深拷，
+    // subs 指针按 ownSubs 位次重建——字面子指向拷贝后的新对象）
+    void deepCopyFrom(const GeoList &s)
+    {
+        values = s.values;
+        src = s.src;
+        calc = s.calc;
+        points = s.points;
+        pointRefs = s.pointRefs;
+        isMatrix = s.isMatrix;
+        mrows = s.mrows;
+        mcols = s.mcols;
+        ownSubs.clear();
+        for (const auto &o : s.ownSubs) {
+            ownSubs.push_back(std::make_unique<GeoList>());
+            ownSubs.back()->deepCopyFrom(*o);
+        }
+        subs.clear();
+        for (GeoList *sp : s.subs) {
+            bool matched = false;
+            for (size_t j = 0; j < s.ownSubs.size(); ++j) {
+                if (sp == s.ownSubs[j].get()) {
+                    subs.push_back(ownSubs[j].get());
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) subs.push_back(sp);   // 外部标签子（inputs 保护）
+        }
+        subPos = s.subPos;
+    }
 
     void update() override { if (calc) calc(this); }
     std::string valueText() const override;

@@ -406,6 +406,29 @@ std::string GeoCurve3::definitionText() const
 
 // ---- GeoFunction ----
 
+// 1.5.5 函数体引用求值：数值 Ref 按现值、UserCall 按现定义解析（滑条
+// 随动/复合函数）。无依赖走原直评路径（含 156包 复函数 z→x 绑定）
+double GeoFunction::evalAt(double x) const
+{
+    if (alt) return alt(x);
+    if (refDeps.empty() && fnDeps.empty()) {
+        return isCx ? body.eval(x, x) : body.eval(x);
+    }
+    auto res = [this](const std::string &nm) -> double {
+        for (const auto &d : refDeps) {
+            if (d.first == nm) return d.second->value;
+        }
+        return NAN;
+    };
+    auto fna = [this](const std::string &nm, double v) -> double {
+        for (const auto &d : fnDeps) {
+            if (d.first == nm) return d.second->evalAt(v);
+        }
+        return NAN;
+    };
+    return body.evalResolved(x, res, fna);
+}
+
 std::string GeoFunction::valueText() const
 {
     if (ineqOp || !ineqChain.empty() || !ineqDNF.empty()) return src;   // 不等式：值列/定义列即原文（可回填重定义）
@@ -532,6 +555,40 @@ std::string GeoList::valueText() const
         return s + "}";
     }
     if (values.empty()) return "{}";
+    // 1.5.5 嵌套列表：按元素序渲染——values 是「自身数值元素 + 子列表扁平
+    // 值」按 subPos 位次的拼接，游标 walk 逐段还原元素序；子列表递归本函数
+    //（矩阵子呈 {{…},{…}} 行串），数值子呈 {a, b}
+    if (!subs.empty()) {
+        std::string s = "{";
+        size_t vi = 0;            // values 游标（跳过子列表扁平段）
+        size_t ownOut = 0;        // 已输出的自身数值元素数（对齐 subPos）
+        int emitted = 0;          // 已输出元素数（>10 截断，GGB 口径）
+        bool trunc = false;
+        auto emitSep = [&]() {
+            if (emitted > 0) s += ", ";
+            ++emitted;
+        };
+        for (size_t k = 0; k < subs.size() && !trunc; ++k) {
+            while (ownOut < subPos[k] && vi < values.size()) {
+                if (emitted >= 10) { trunc = true; break; }
+                emitSep();
+                s += FormatNum(values[vi++]);
+                ++ownOut;
+            }
+            if (trunc) break;
+            if (emitted >= 10) { trunc = true; break; }
+            emitSep();
+            s += subs[k]->valueText();
+            vi += subs[k]->values.size();   // 跳过该子的扁平段
+        }
+        while (!trunc && vi < values.size()) {
+            if (emitted >= 10) { trunc = true; break; }
+            emitSep();
+            s += FormatNum(values[vi++]);
+        }
+        if (trunc) s += ", …";
+        return s + "}";
+    }
     if (isMatrix) {
         // 矩阵按行拆行显示（{{1,2},{3,4}} → 两行花括号串）；GGB 用 LaTeX
         // 矩阵排版，文本代数区用行串等价呈现

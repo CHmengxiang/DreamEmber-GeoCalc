@@ -11,16 +11,17 @@
 namespace dreamember {
 
 struct Expr::Node {
-    enum class Kind { Num, Var, YVar, Param, Ref, Bin, Call, If };
+    enum class Kind { Num, Var, YVar, Param, Ref, Bin, Call, If, UserCall };
     Kind kind = Kind::Num;
     double num = 0.0;
     bool isBool = false;   // 布尔字面量 true/false（1.0.6.5）：仍按 1/0 求值，
                            // 顶层时 isBoolLike 为真 → 值列显示 true/false
     char op = 0;
-    std::string name;   // Var/YVar/Param 无用；Ref=对象标签；Call=函数名
+    std::string name;   // Var/YVar/Param 无用；Ref=对象标签；Call/UserCall=函数名
     std::unique_ptr<Node> l, r;
     std::vector<std::unique_ptr<Node>> args;   // Call 的实参表（1~2 参）；
                                                // If：args[0]=条件 args[1]=则 args[2]=否则（可缺）
+                                               // UserCall：args[0]=实参（单参，GeoFunction 单变量口径）
 };
 
 namespace {
@@ -315,6 +316,7 @@ bool IsCommandCallName(const std::string &n)
         "taylor",   // 1.2.0.9 泰勒多项式（防快捷建点劫持）
         "locus",    // 1.2.0.14 轨迹（防快捷建点劫持）
         "complexroots", "csolve",   // 1.4.0.3 复根（防快捷建点劫持）
+        "solve",    // 1.5.5 实数解（防快捷建点劫持：Solve(x^2=4, x) 带逗号）
         "complex", "re", "im", "absc", "arg", "conjugate", "sqrtc",
         "mulc", "divc", "addc", "subc",   // 1.2.0.15 复数族（防劫持）
         "plane", "surface",     // 1.0.8.2 三维命令（Plane(1,2,3)/参数曲面同防）
@@ -415,7 +417,8 @@ double CallFnN(const std::string &n, const double *v, int argc)
 }
 
 double EvalNode(const Expr::Node *n, double x, double y, double param,
-                const std::function<double(const std::string &)> *resolve)
+                const std::function<double(const std::string &)> *resolve,
+                const std::function<double(const std::string &, double)> *fnApply = nullptr)
 {
     switch (n->kind) {
     case Expr::Node::Kind::Num: return n->num;
@@ -425,11 +428,19 @@ double EvalNode(const Expr::Node *n, double x, double y, double param,
     case Expr::Node::Kind::Ref:
         // 对象标签引用（轮 D 表格公式）：无 resolver 或查不到一律 NaN
         return resolve != nullptr ? (*resolve)(n->name) : NAN;
+    case Expr::Node::Kind::UserCall: {
+        // 1.5.5 用户函数调用 f(expr)：实参先求值，函数应用走 fnApply
+        //（无 fnApply 时 NaN——旧路径对含 UserCall 的树透明降级）
+        const double av = EvalNode(n->args[0].get(), x, y, param, resolve,
+                                   fnApply);
+        if (!std::isfinite(av) || fnApply == nullptr) return NAN;
+        return (*fnApply)(n->name, av);
+    }
     case Expr::Node::Kind::Call: {
         double v[2] = { 0, 0 };
         int argc = 0;
         for (auto &arg : n->args) {
-            if (argc < 2) v[argc] = EvalNode(arg.get(), x, y, param, resolve);
+            if (argc < 2) v[argc] = EvalNode(arg.get(), x, y, param, resolve, fnApply);
             ++argc;
         }
         return CallFnN(n->name, v, argc);
@@ -437,15 +448,15 @@ double EvalNode(const Expr::Node *n, double x, double y, double param,
     case Expr::Node::Kind::If: {
         // If(条件, 则[, 否则])（1.0.6.4 条件层）：条件真（非零有限）取则，
         // 假/非有限取否则；两参形式假时 NaN（画函数即断点洞）
-        const double c = EvalNode(n->args[0].get(), x, y, param, resolve);
+        const double c = EvalNode(n->args[0].get(), x, y, param, resolve, fnApply);
         if (std::isfinite(c) && c != 0.0) {
-            return EvalNode(n->args[1].get(), x, y, param, resolve);
+            return EvalNode(n->args[1].get(), x, y, param, resolve, fnApply);
         }
         return n->args.size() > 2
-            ? EvalNode(n->args[2].get(), x, y, param, resolve) : NAN;
+            ? EvalNode(n->args[2].get(), x, y, param, resolve, fnApply) : NAN;
     }
     case Expr::Node::Kind::Bin: {
-        double a = EvalNode(n->l.get(), x, y, param, resolve);
+        double a = EvalNode(n->l.get(), x, y, param, resolve, fnApply);
         // 后缀一元算符（! % °）与逻辑非（~，r 为空）：先于二元求值分支处理
         switch (n->op) {
         case '!': {   // 阶乘：仅非负整数（≤170 防溢出）
@@ -464,7 +475,7 @@ double EvalNode(const Expr::Node *n, double x, double y, double param,
         default:
             break;
         }
-        double b = EvalNode(n->r.get(), x, y, param, resolve);
+        double b = EvalNode(n->r.get(), x, y, param, resolve, fnApply);
         switch (n->op) {
         case '+': return a + b;
         case '-': return a - b;
@@ -667,6 +678,7 @@ public:
     // refs 模式（轮 D）：未知标识符收进 refs（Ref 节点）而非报错
     bool allowRefs = false;
     std::vector<std::string> refs;
+    std::vector<std::string> fnCalls;   // 1.5.5 UserCall 函数名（去重）
 
     std::unique_ptr<Expr::Node> run()
     {
@@ -733,6 +745,16 @@ private:
         auto n = std::make_unique<Expr::Node>();
         n->kind = Expr::Node::Kind::Ref;
         n->name = name;
+        return n;
+    }
+    // 1.5.5 用户函数调用节点（单参；函数名由调用方校验）
+    std::unique_ptr<Expr::Node> mkUserCall(const std::string &name,
+                                           std::unique_ptr<Expr::Node> arg)
+    {
+        auto n = std::make_unique<Expr::Node>();
+        n->kind = Expr::Node::Kind::UserCall;
+        n->name = name;
+        n->args.push_back(std::move(arg));
         return n;
     }
     std::unique_ptr<Expr::Node> mkBin(char op, std::unique_ptr<Expr::Node> l, std::unique_ptr<Expr::Node> r)
@@ -983,9 +1005,31 @@ private:
                     // 「未知函数」误导
                     if (IsCommandCallName(name)) {
                         err = name + " 是指令，只能单独使用，不能嵌在表达式中";
-                    } else {
-                        err = "未知函数 " + name;
+                        return nullptr;
                     }
+                    // 1.5.5 用户函数调用（refs 模式）：非内置/命令的 Name(expr)
+                    // 单参形式记 UserCall 节点，函数名进 refs/fnCalls 由调用方
+                    // 校验存在与类型（GeoFunction）。保留名（坐标变量/常量/
+                    // 布尔字面量/参数名/虚数单位）与多参形式不在此列，维持
+                    // 「未知函数」文案
+                    const bool reserved =
+                        name == "x" || name == "X" || name == "y" || name == "Y"
+                        || name == "i" || name == "pi" || name == "PI"
+                        || name == "Pi" || name == "e" || name == "∞"
+                        || name == "true" || name == "True" || name == "TRUE"
+                        || name == "false" || name == "False" || name == "FALSE"
+                        || (!param.empty() && name == param);
+                    if (allowRefs && !reserved && args.size() == 1) {
+                        if (std::find(refs.begin(), refs.end(), name) == refs.end()) {
+                            refs.push_back(name);
+                        }
+                        if (std::find(fnCalls.begin(), fnCalls.end(), name)
+                            == fnCalls.end()) {
+                            fnCalls.push_back(name);
+                        }
+                        return mkUserCall(name, std::move(args[0]));
+                    }
+                    err = "未知函数 " + name;
                     return nullptr;
                 }
                 if ((int)args.size() < lo || (int)args.size() > hi) {
@@ -1086,6 +1130,7 @@ bool Expr::parse(const std::string &src, std::string &err, const std::string &pa
     hasX_ = p.hasX;
     hasY_ = p.hasY;
     refs_ = p.refs;
+    fnCalls_ = p.fnCalls;
     text_ = t;
     return true;
 }
@@ -1115,6 +1160,15 @@ double Expr::evalResolved(double x,
     // param 复用 x 槽位：refs 模式表达式不含 Var 节点（调用侧 containsX/Y 把关），
     // param 命名节点直接取 x 求值
     return EvalNode(root_.get(), x, 0.0, x, &resolve);
+}
+
+// 1.5.5 用户函数调用求值（fnApply：函数名+实参值 → 函数值）
+double Expr::evalResolved(double x,
+                          const std::function<double(const std::string &)> &resolve,
+                          const std::function<double(const std::string &, double)> &fnApply) const
+{
+    if (!root_) return NAN;
+    return EvalNode(root_.get(), x, 0.0, x, &resolve, &fnApply);
 }
 
 double Expr::evalXYResolved(double x, double y,
@@ -1178,6 +1232,9 @@ bool EvalNodeVal(const Expr::Node *n, const ValResolve *resolve, ExprVal &out)
         return true;
     case Expr::Node::Kind::Ref:
         return resolve != nullptr && (*resolve)(n->name, out);
+    case Expr::Node::Kind::UserCall:
+        // 矩阵算术不支持用户函数应用（调用方给运算规则文案）
+        return false;
     case Expr::Node::Kind::Call: {
         ExprVal a[2];
         int argc = 0;
@@ -1358,6 +1415,9 @@ static bool EvalNodeCx(const Expr::Node *n, const CxResolve *resolve,
     }
     case Expr::Node::Kind::If:
         return false;
+    case Expr::Node::Kind::UserCall:
+        // 复域不支持用户函数应用（复函数体内引用定义期已拒）
+        return false;
     case Expr::Node::Kind::Bin: {
         if (n->op == '!' || n->op == '%' || n->op == (char)0xB0 || !n->r) {
             return false;
@@ -1505,6 +1565,37 @@ bool Expr::linearCoef(double &k, double &m) const
 }
 
 // 顶层比较/逻辑（< L > G = N & | ~）→ 布尔对象（1.0.6.4）
+// 1.5.5 树根 UserCall 判定 + 实参子树深拷（裸 f(2) 建图上点用）
+namespace {
+std::unique_ptr<Expr::Node> CloneNodeDeep(const Expr::Node *n)
+{
+    auto c = std::make_unique<Expr::Node>();
+    c->kind = n->kind;
+    c->num = n->num;
+    c->isBool = n->isBool;
+    c->op = n->op;
+    c->name = n->name;
+    for (const auto &a : n->args) c->args.push_back(CloneNodeDeep(a.get()));
+    if (n->l) c->l = CloneNodeDeep(n->l.get());
+    if (n->r) c->r = CloneNodeDeep(n->r.get());
+    return c;
+}
+}
+
+bool Expr::rootUserCall(std::string &name, Expr &argOut) const
+{
+    if (!root_ || root_->kind != Node::Kind::UserCall) return false;
+    name = root_->name;
+    argOut.root_ =
+        std::shared_ptr<const Node>(CloneNodeDeep(root_->args[0].get()));
+    argOut.hasX_ = false;
+    argOut.hasY_ = false;
+    argOut.text_.clear();
+    argOut.refs_.clear();
+    argOut.fnCalls_.clear();
+    return true;
+}
+
 bool Expr::isBoolLike() const
 {
     if (!root_) return false;

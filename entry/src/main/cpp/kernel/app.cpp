@@ -1515,6 +1515,277 @@ static bool ParseFlattenLiteral(const std::string &s, std::vector<double> &out,
     return true;
 }
 
+// 1.5.5 Solve 变量归一：整标识符替换（词边界感知；希腊标识符 UTF-8 双字节
+// 同支持），非标识符字符原样通过
+static std::string ReplaceIdent(const std::string &src, const std::string &from,
+                                const std::string &to)
+{
+    if (from.empty() || from == to) return src;
+    std::string out;
+    out.reserve(src.size() + 16);
+    for (size_t i = 0; i < src.size();) {
+        const bool idStart = IsGreekAt(src, i)
+            || isalpha((unsigned char)src[i]) || src[i] == '_';
+        if (idStart) {
+            size_t j = i;
+            while (j < src.size()) {
+                if (IsGreekAt(src, j)) { j += 2; continue; }
+                if (isalnum((unsigned char)src[j]) || src[j] == '_') { ++j; continue; }
+                break;
+            }
+            const std::string id = src.substr(i, j - i);
+            out += id == from ? to : id;
+            i = j;
+            continue;
+        }
+        out += src[i];
+        ++i;
+    }
+    return out;
+}
+
+// 1.5.5 嵌套列表的（纯静态）子字面量构建：矩阵 {{…}} / 扁平 {…} / 递归
+// 嵌套。元素为数值字面量表达式（plain parse，不含引用——子列表静态口径）。
+// 扁平 values = 自身数值 + 子扁平按 subPos 位次拼接（统计/排序摊平消费，
+// GGB 口径）。失败填 err 返回 false
+static bool BuildStaticListLiteral(const std::string &lit, GeoList &out,
+                                   std::string &err)
+{
+    if (lit.size() < 2 || lit.front() != '{' || lit.back() != '}') {
+        err = "列表字面量格式：{a,b,…}";
+        return false;
+    }
+    const std::string inner = lit.substr(1, lit.size() - 2);
+    // 矩阵形态：花括号/逗号/空白之外无残余文本
+    bool matrixForm = false;
+    if (inner.find('{') != std::string::npos) {
+        matrixForm = true;
+        int depth = 0;
+        for (char c : inner) {
+            if (c == '{') ++depth;
+            else if (c == '}') --depth;
+            else if (depth == 0 && c != ',' && !isspace((unsigned char)c)) {
+                matrixForm = false;
+                break;
+            }
+        }
+    }
+    if (matrixForm) {
+        int rows = 0, cols = -1;
+        size_t pos = 0;
+        while (pos < inner.size()) {
+            const size_t rb = inner.find('{', pos);
+            if (rb == std::string::npos) break;
+            const size_t re = inner.find('}', rb);
+            if (re == std::string::npos) { err = "矩阵行缺少右花括号"; return false; }
+            const std::string row = inner.substr(rb + 1, re - rb - 1);
+            int cnt = 0;
+            size_t rs = 0;
+            for (;;) {
+                const size_t rc = row.find(',', rs);
+                const std::string part = row.substr(rs,
+                    rc == std::string::npos ? std::string::npos : rc - rs);
+                const std::string t = Trim(part);
+                if (!t.empty()) {
+                    Expr e;
+                    std::string perr;
+                    if (!e.parse(t, perr)) {
+                        err = perr.empty() ? "矩阵元素无法解析: " + t : perr;
+                        return false;
+                    }
+                    if (e.containsX() || e.containsY()) {
+                        err = "矩阵元素不能含变量: " + t;
+                        return false;
+                    }
+                    const double v = e.eval(0.0);
+                    if (!std::isfinite(v)) {
+                        err = "矩阵元素不是有限数: " + t;
+                        return false;
+                    }
+                    out.values.push_back(v);
+                    ++cnt;
+                }
+                if (rc == std::string::npos) break;
+                rs = rc + 1;
+            }
+            if (cols < 0) cols = cnt;
+            else if (cnt != cols) { err = "矩阵各行元素个数不一致"; return false; }
+            ++rows;
+            pos = re + 1;
+        }
+        if (rows <= 0 || cols <= 0) { err = "矩阵不能为空"; return false; }
+        out.isMatrix = true;
+        out.mrows = rows;
+        out.mcols = cols;
+        return true;
+    }
+    // 扁平/嵌套：深度感知顶层分段
+    std::vector<std::string> parts;
+    {
+        int depth = 0;
+        size_t start = 0;
+        for (size_t i = 0; i <= inner.size(); ++i) {
+            if (i == inner.size() || inner[i] == ',') {
+                if (depth == 0) {
+                    parts.push_back(inner.substr(start, i - start));
+                    start = i + 1;
+                }
+            } else if (inner[i] == '{') {
+                ++depth;
+            } else if (inner[i] == '}') {
+                --depth;
+            }
+        }
+        if (depth != 0) { err = "列表字面量格式：{a,b,…}"; return false; }
+    }
+    for (const std::string &part : parts) {
+        const std::string t = Trim(part);
+        if (t.empty()) continue;
+        if (t.front() == '{') {
+            if (t.back() != '}') {
+                err = "列表字面量格式：{a,b,…}";
+                return false;
+            }
+            auto sub = std::make_unique<GeoList>();
+            std::string serr;
+            if (!BuildStaticListLiteral(t, *sub, serr)) { err = serr; return false; }
+            out.subPos.push_back(out.values.size());
+            out.subs.push_back(sub.get());
+            out.ownSubs.push_back(std::move(sub));
+            continue;
+        }
+        Expr e;
+        std::string perr;
+        if (!e.parse(t, perr) || e.containsX() || e.containsY()
+            || !e.refs().empty()) {
+            err = perr.empty() ? "列表元素无法解析: " + t : perr;
+            return false;
+        }
+        const double v = e.eval(0.0);
+        if (!std::isfinite(v)) { err = "列表元素不是有限数: " + t; return false; }
+        out.values.push_back(v);
+    }
+    if (out.values.empty() && out.subs.empty()) { err = "列表不能为空"; return false; }
+    if (!out.subs.empty()) {
+        // 扁平快照 = 自身数值 + 子扁平按 subPos 位次拼接
+        std::vector<double> flat;
+        size_t oi = 0;
+        for (size_t k = 0; k < out.subs.size(); ++k) {
+            while (oi < out.subPos[k]) flat.push_back(out.values[oi++]);
+            for (double v : out.subs[k]->values) flat.push_back(v);
+        }
+        while (oi < out.values.size()) flat.push_back(out.values[oi++]);
+        out.values.swap(flat);
+    }
+    return true;
+}
+
+// 1.5.5 顶层嵌套列表构建：元素 = 数值字面量表达式 / 子列表字面量（静态
+// 递归） / 列表·矩阵标签（直引随动，inputs 注册）。数值标签引用维持拒绝
+//（probe_1073 C11 契约）；点元素与子列表混排拒绝（GeoList 单容器口径）。
+// 非嵌套形态（无子元素）返回 false 且不动 L——调用方维持原错误文案
+static bool ParseNestedListElems(const std::string &inner, Kernel &k,
+                                 GeoList *L, std::string &err)
+{
+    std::vector<std::string> parts;
+    {
+        int depth = 0;
+        size_t start = 0;
+        for (size_t i = 0; i <= inner.size(); ++i) {
+            if (i == inner.size() || inner[i] == ',') {
+                if (depth == 0) {
+                    parts.push_back(inner.substr(start, i - start));
+                    start = i + 1;
+                }
+            } else if (inner[i] == '{') {
+                ++depth;
+            } else if (inner[i] == '}') {
+                --depth;
+            }
+        }
+        if (depth != 0) { err = "列表字面量格式：{a,b,…}"; return false; }
+    }
+    std::vector<double> ownVals;
+    std::vector<std::unique_ptr<GeoList>> ownSubs;
+    std::vector<GeoList *> subs;
+    std::vector<size_t> subPos;
+    std::vector<GeoList *> labelSubs;
+    bool anySub = false;
+    for (const std::string &part : parts) {
+        const std::string t = Trim(part);
+        if (t.empty()) continue;
+        if (t.front() == '{') {
+            if (t.back() != '}') {
+                err = "列表字面量格式：{a,b,…}";
+                return false;
+            }
+            auto sub = std::make_unique<GeoList>();
+            std::string serr;
+            if (!BuildStaticListLiteral(t, *sub, serr)) { err = serr; return false; }
+            subPos.push_back(ownVals.size());
+            subs.push_back(sub.get());
+            ownSubs.push_back(std::move(sub));
+            anySub = true;
+            continue;
+        }
+        // 列表/矩阵标签 → 直引子（点列表不收——混排拒绝口径）
+        GeoList *gl = dynamic_cast<GeoList *>(k.lookup(t));
+        if (gl != nullptr && gl->points.empty()) {
+            subPos.push_back(ownVals.size());
+            subs.push_back(gl);
+            labelSubs.push_back(gl);
+            anySub = true;
+            continue;
+        }
+        // 数值字面量（引用拒绝——数值标签维持 {t1} 拒绝契约）
+        Expr e;
+        std::string perr;
+        if (!e.parse(t, perr) || e.containsX() || e.containsY()
+            || !e.refs().empty()) {
+            err = perr.empty() ? "列表元素无法解析: " + t : perr;
+            return false;
+        }
+        const double v = e.eval(0.0);
+        if (!std::isfinite(v)) { err = "列表元素不是有限数: " + t; return false; }
+        ownVals.push_back(v);
+    }
+    if (!anySub) return false;   // 非嵌套形态——调用方维持原错误文案
+    L->ownSubs = std::move(ownSubs);
+    L->subs = subs;
+    L->subPos = subPos;
+    L->values.clear();
+    {
+        size_t oi = 0;
+        for (size_t k2 = 0; k2 < L->subs.size(); ++k2) {
+            while (oi < L->subPos[k2]) L->values.push_back(ownVals[oi++]);
+            for (double v : L->subs[k2]->values) L->values.push_back(v);
+        }
+        while (oi < ownVals.size()) L->values.push_back(ownVals[oi++]);
+    }
+    if (!labelSubs.empty()) {
+        // 依随：标签子现值重拼（结构/位次静态；ownVals 全静态字面量）
+        std::vector<double> ownSnapshot = ownVals;
+        std::vector<GeoList *> slotSubs = subs;
+        std::vector<size_t> slotPos = subPos;
+        L->calc = [ownSnapshot, slotSubs, slotPos](GeoList *g) {
+            g->values.clear();
+            size_t oi = 0;
+            for (size_t k2 = 0; k2 < slotSubs.size(); ++k2) {
+                while (oi < slotPos[k2]) {
+                    g->values.push_back(ownSnapshot[oi++]);
+                }
+                for (double v : slotSubs[k2]->values) g->values.push_back(v);
+            }
+            while (oi < ownSnapshot.size()) {
+                g->values.push_back(ownSnapshot[oi++]);
+            }
+        };
+        for (GeoList *r : labelSubs) L->inputs.push_back(r);
+        L->update();
+    }
+    return true;
+}
+
 // 1.0.6.3 动态数值实参：表达式树 + 引用名→数值对象表（Take 起止序号、
 // Sequence 端点步长等）。evalNow() 按对象当前值求值——闭包捕获本结构即
 // 获得依随重算；字面量实参树为常数、refs 为空
@@ -1693,8 +1964,12 @@ bool Kernel::inputImpl(const std::string &srcRaw)
         name.resize(name.size() - 5);
         surfaceForm = true;
     }
+    // 1.5.5 函数定义形态标记：f(x)= 左部——常数右部（f(x)=3/f(x)=a）须落
+    // 常数函数而非数值赋值（GGB 口径），数值分支据此放行
+    bool fnForm = false;
     if (hasAssign && name.size() > 3 && name.compare(name.size() - 3, 3, "(x)") == 0) {
         name.resize(name.size() - 3);
+        fnForm = true;
     }
     // 156包 复函数形式左部 f(z)=：剥 "(z)" 置 cxForm（占用检查用裸名，
     // 定义分支据此走复函数路径）
@@ -2141,95 +2416,157 @@ bool Kernel::inputImpl(const std::string &srcRaw)
 
     // 1.5) 列表：{...} 或 L={...}（N6 批次③；元素为不含 x 的数值表达式）。
     // 1.0.6.1：{{...},{...}} 嵌套形式按矩阵解析（GGB 矩阵 = 列表的列表，
-    // 行主序扁平进 values，isMatrix/mrows/mcols 落位；行错位即拒）
+    // 行主序扁平进 values，isMatrix/mrows/mcols 落位；行错位即拒）。
+    // 1.5.5：矩阵元素收 refs 模式（{{s,1},{0,s}} 滑条随动，依随矩阵）；
+    // 混合嵌套形态（{1,{2,3}}）不再在此报错，落 1.5b 嵌套分支
     if (!made && !rhs.empty() && rhs.front() == '{' && rhs.back() == '}'
         && (name.empty() || name.find('(') == std::string::npos)) {
         const std::string inner = rhs.substr(1, rhs.size() - 2);
         auto L = std::make_unique<GeoList>();
         L->src = "{" + inner + "}";
-        // 嵌套判定：非引号区首个 '{' 在末尾之前（{{1,2},{3,4}} vs {1,{2}} 中
-        // 混合形式也按矩阵处理——上游 混合即未定义，我们直接拒绝）
+        // 嵌套判定：非引号区首个 '{' 在末尾之前。残余结构检查先行——
+        // 花括号/逗号/空白之外有文本（{1,{2,3}} 的 '1'）= 混合嵌套形态，
+        // 不作矩阵处理，落 1.5b 嵌套分支
         {
             size_t firstBrace = std::string::npos;
             for (size_t bi = 0; bi < inner.size(); ++bi) {
                 if (inner[bi] == '{') { firstBrace = bi; break; }
             }
             if (firstBrace != std::string::npos) {
-                // 矩阵字面量：逐行拆 {..}，行内逐元素求值
-                int rows = 0, cols = -1;
-                bool ok = true;
-                size_t pos = 0;
-                while (pos < inner.size() && ok) {
-                    const size_t rb = inner.find('{', pos);
-                    if (rb == std::string::npos) break;
-                    const size_t re = inner.find('}', rb);
-                    if (re == std::string::npos) {
-                        lastError = "矩阵行缺少右花括号";
-                        ok = false;
-                        break;
-                    }
-                    const std::string row = inner.substr(rb + 1, re - rb - 1);
-                    int cnt = 0;
-                    size_t rs = 0;
-                    for (;;) {
-                        const size_t rc = row.find(',', rs);
-                        const std::string part = row.substr(rs,
-                            rc == std::string::npos ? std::string::npos : rc - rs);
-                        const std::string t = Trim(part);
-                        if (!t.empty()) {
-                            Expr e;
-                            std::string err;
-                            if (!e.parse(t, err)) {
-                                lastError = err.empty() ? "矩阵元素无法解析: " + t : err;
-                                ok = false;
-                            } else if (e.containsX() || e.containsY()) {
-                                lastError = "矩阵元素不能含变量: " + t;
-                                ok = false;
-                            } else {
-                                const double v = e.eval(0.0);
-                                if (!std::isfinite(v)) {
-                                    lastError = "矩阵元素不是有限数: " + t;
-                                    ok = false;
-                                } else {
-                                    L->values.push_back(v);
-                                    ++cnt;
-                                }
-                            }
-                        }
-                        if (rc == std::string::npos || !ok) break;
-                        rs = rc + 1;
-                    }
-                    if (ok) {
-                        if (cols < 0) cols = cnt;
-                        else if (cnt != cols) {
-                            lastError = "矩阵各行元素个数不一致";
-                            ok = false;
-                        }
-                    }
-                    if (!ok) break;
-                    ++rows;
-                    pos = re + 1;
-                }
-                if (!ok) return false;
-                // 行间残余文本（如 "{1,2}x{3,4}"）：只在花括号/逗号/空白之外
-                // 扫描，数字与运算符是行内容的一部分，不在此判
+                // 结构检查：矩阵形态要求「行间残余文本为空（花括号/逗号/
+                // 空白之外无字符）」且「行内无嵌套花括号（{{{…}}} 落嵌套
+                // 分支）」。任一不满足 = 混合嵌套形态，不作矩阵处理
+                bool mixedForm = false;
                 {
                     int depth = 0;
                     for (size_t ci = 0; ci < inner.size(); ++ci) {
                         const char c = inner[ci];
-                        if (c == '{') ++depth;
-                        else if (c == '}') --depth;
-                        else if (depth == 0 && c != ',' && !isspace((unsigned char)c)) {
-                            lastError = "矩阵字面量格式：{{a,b},…}";
-                            return false;
+                        if (c == '{') {
+                            if (depth >= 1) { mixedForm = true; break; }
+                            ++depth;
+                        } else if (c == '}') {
+                            --depth;
+                            if (depth < 0) { mixedForm = true; break; }
+                        } else if (depth == 0 && c != ',' && !isspace((unsigned char)c)) {
+                            mixedForm = true;
+                            break;
                         }
                     }
+                    if (depth != 0) mixedForm = true;
                 }
-                if (rows <= 0 || cols <= 0) { lastError = "矩阵不能为空"; return false; }
-                L->isMatrix = true;
-                L->mrows = rows;
-                L->mcols = cols;
-                made = std::move(L);
+                if (!mixedForm) {
+                    // 矩阵字面量：逐行拆 {..}，行内逐元素求值（refs 模式：
+                    // 数值对象引用进 deps 建依随矩阵；其余引用拒绝）
+                    std::vector<std::vector<Expr>> grid;
+                    std::vector<std::pair<std::string, GeoNumeric *>> mdeps;
+                    int rows = 0, cols = -1;
+                    bool ok = true;
+                    size_t pos = 0;
+                    while (pos < inner.size() && ok) {
+                        const size_t rb = inner.find('{', pos);
+                        if (rb == std::string::npos) break;
+                        const size_t re = inner.find('}', rb);
+                        if (re == std::string::npos) {
+                            lastError = "矩阵行缺少右花括号";
+                            ok = false;
+                            break;
+                        }
+                        const std::string row = inner.substr(rb + 1, re - rb - 1);
+                        int cnt = 0;
+                        size_t rs = 0;
+                        std::vector<Expr> rowE;
+                        for (;;) {
+                            const size_t rc = row.find(',', rs);
+                            const std::string part = row.substr(rs,
+                                rc == std::string::npos ? std::string::npos : rc - rs);
+                            const std::string t = Trim(part);
+                            if (!t.empty()) {
+                                Expr e;
+                                std::string err;
+                                if (!e.parse(t, err, std::string(), true)) {
+                                    lastError = err.empty()
+                                        ? "矩阵元素无法解析: " + t : err;
+                                    ok = false;
+                                } else if (e.containsX() || e.containsY()) {
+                                    lastError = "矩阵元素不能含变量: " + t;
+                                    ok = false;
+                                } else {
+                                    bool elOk = true;
+                                    for (const std::string &rn : e.refs()) {
+                                        GeoNumeric *dn = dynamic_cast<GeoNumeric *>(
+                                            lookup(rn));
+                                        if (dn == nullptr) {
+                                            lastError = lookup(rn) != nullptr
+                                                ? "矩阵元素引用须为数值对象: " + rn
+                                                : "对象不存在: " + rn;
+                                            elOk = false;
+                                            break;
+                                        }
+                                        bool seen = false;
+                                        for (const auto &d : mdeps) {
+                                            if (d.second == dn) { seen = true; break; }
+                                        }
+                                        if (!seen) mdeps.emplace_back(rn, dn);
+                                    }
+                                    if (elOk) {
+                                        rowE.push_back(std::move(e));
+                                        ++cnt;
+                                    } else {
+                                        ok = false;   // 引用不可解：整式失败
+                                    }
+                                }
+                            }
+                            if (rc == std::string::npos || !ok) break;
+                            rs = rc + 1;
+                        }
+                        if (ok) {
+                            if (cols < 0) cols = cnt;
+                            else if (cnt != cols) {
+                                lastError = "矩阵各行元素个数不一致";
+                                ok = false;
+                            }
+                        }
+                        if (!ok) break;
+                        grid.push_back(std::move(rowE));
+                        ++rows;
+                        pos = re + 1;
+                    }
+                    if (!ok) return false;
+                    if (rows <= 0 || cols <= 0) { lastError = "矩阵不能为空"; return false; }
+                    L->isMatrix = true;
+                    L->mrows = rows;
+                    L->mcols = cols;
+                    if (mdeps.empty()) {
+                        // 静态矩阵：解析期定型（原口径）
+                        for (const auto &rowE : grid) {
+                            for (const Expr &e : rowE) {
+                                L->values.push_back(e.eval(0.0));
+                            }
+                        }
+                    } else {
+                        // 1.5.5 依随矩阵：元素表达式按引用现值重算
+                        //（行主序扁平重填，维度静态）
+                        L->calc = [grid, mdeps](GeoList *g) {
+                            g->values.clear();
+                            for (const auto &rowE : grid) {
+                                for (const Expr &e : rowE) {
+                                    g->values.push_back(e.evalResolved(0.0,
+                                        [mdeps](const std::string &nm) -> double {
+                                            for (const auto &d : mdeps) {
+                                                if (d.first == nm) {
+                                                    return d.second->value;
+                                                }
+                                            }
+                                            return NAN;
+                                        }));
+                                }
+                            }
+                        };
+                        for (const auto &d : mdeps) L->inputs.push_back(d.second);
+                        L->update();
+                    }
+                    made = std::move(L);
+                }
             }
         }
     }
@@ -2253,15 +2590,21 @@ bool Kernel::inputImpl(const std::string &srcRaw)
             }
         } else if (!ParseListValues(inner, L->values, lerr)) {
             // 数值解析失败回探点标签引用（{A,B}）；已有元素解析为点时按
-            // 点侧文案（混排更可读），否则保留数值侧原文案
+            // 点侧文案（混排更可读），否则保留数值侧原文案。
+            // 1.5.5 点引用也失败 → 嵌套列表尝试（{M1,M2}/{1,{2,3}}）；仍
+            // 不成嵌套形态才维持原错误
             std::vector<GeoPoint *> deps2;
             std::string perr;
             int rc = 0;
-            if (!ParsePointList(inner, *this, L.get(), deps2, rc, perr)) {
-                lastError = rc > 0 ? perr : lerr;
-                return false;
+            if (ParsePointList(inner, *this, L.get(), deps2, rc, perr)) {
+                refDeps = std::move(deps2);
+            } else {
+                std::string nerr;
+                if (!ParseNestedListElems(inner, *this, L.get(), nerr)) {
+                    lastError = rc > 0 ? perr : lerr;
+                    return false;
+                }
             }
-            refDeps = std::move(deps2);
         }
         if (!refDeps.empty()) {
             L->calc = [refs = refDeps](GeoList *g) {
@@ -2546,7 +2889,8 @@ bool Kernel::inputImpl(const std::string &srcRaw)
                     }
                 }
                 Expr t;
-                if (!made && !cxForm && t.parse(norm, err, std::string(), true)
+                if (!made && !cxForm && !fnForm
+                    && t.parse(norm, err, std::string(), true)
                     && !t.containsX()
                     && !t.containsY() && !surfaceForm && name != "z") {
                     // 148包 复数通道触发判定：rhs 含 i 字面量或复数点引用
@@ -2898,9 +3242,19 @@ bool Kernel::inputImpl(const std::string &srcRaw)
             if (!surfaceForm && name == "z") name.clear();
         }
         if (!made) {
-            if (!body.parse(norm, err)) {
-                lastError = err;
-                return false;
+            std::string perr;
+            const bool plainOk = body.parse(norm, perr);
+            bool refsMode = false;
+            if (!plainOk) {
+                // 1.5.5 refs 回落：含滑条引用（f(x)=a*x²）或用户函数调用
+                //（f(2)、2*f(2)、f(x)=2*g(x)）的式子 plain parse 报未知，
+                // refs 模式重解析后按引用类型定型；两次都败维持 plain 文案
+                std::string rerr;
+                if (!body.parse(norm, rerr, std::string(), true)) {
+                    lastError = perr;
+                    return false;
+                }
+                refsMode = true;
             }
             if (body.containsY()) {
                 // y 已是第二变量（批次⑥）：单变量函数路径静默按 y=0 求值会画错，
@@ -2909,15 +3263,198 @@ bool Kernel::inputImpl(const std::string &srcRaw)
                             "或曲面 f(x,y)=…";
                 return false;
             }
-            if (!body.containsX()) {
-                lastError = "表达式不含 x，暂不绘制";
+            // 1.5.5 裸输入恰为单标识符（已有对象/不存在标签）：GGB 同款
+            // 「已存在」/「对象不存在」文案，先于引用解析给出
+            if (refsMode && body.fnCalls().empty() && body.refs().size() == 1
+                && Trim(norm) == body.refs()[0]) {
+                const std::string &lbl = body.refs()[0];
+                lastError = lookup(lbl) != nullptr
+                    ? "标签 " + lbl + " 已存在"
+                    : "对象不存在: " + lbl;
                 return false;
             }
-            auto f = std::make_unique<GeoFunction>();
-            f->src = norm;
-            f->body = std::move(body);
-            made = std::move(f);
-            if (hasAssign && name.find('(') != std::string::npos) name = lhsName;
+            // 1.5.5 函数体引用解析（refs 模式才有 Ref/UserCall 节点）：
+            // 数值对象→refDeps（滑条随动）、用户函数→fnDeps（复合调用）；
+            // 其余对象类型拒绝
+            std::vector<std::pair<std::string, GeoNumeric *>> fdeps;
+            std::vector<std::pair<std::string, GeoFunction *>> fndeps;
+            if (refsMode) {
+                bool unres = false;
+                std::string badNm;
+                bool missNm = false;
+                for (const std::string &rn : body.refs()) {
+                    GeoElement *ge = lookup(rn);
+                    GeoNumeric *dn = dynamic_cast<GeoNumeric *>(ge);
+                    if (dn != nullptr) {
+                        fdeps.emplace_back(rn, dn);
+                        continue;
+                    }
+                    GeoFunction *gf = dynamic_cast<GeoFunction *>(ge);
+                    if (gf != nullptr && !gf->isCx && gf->definable()) {
+                        fndeps.emplace_back(rn, gf);
+                        continue;
+                    }
+                    unres = true;
+                    badNm = rn;
+                    missNm = ge == nullptr;
+                    break;
+                }
+                if (unres) {
+                    lastError = missNm ? "对象不存在: " + badNm
+                                       : "表达式引用须为数值或函数: " + badNm;
+                    return false;
+                }
+                // 裸函数引用（2*f）非调用形态：拒绝（GGB 无函数值直取语法；
+                // f(x)=2*g(x) 复合的 g 在 fnCalls 中不受此限）
+                for (const auto &d : fndeps) {
+                    if (std::find(body.fnCalls().begin(), body.fnCalls().end(),
+                                  d.first) == body.fnCalls().end()) {
+                        lastError = "函数引用须带实参调用: " + d.first;
+                        return false;
+                    }
+                }
+            }
+            if (!body.containsX()) {
+                // 坐标保留名不落数值/常数函数（x=f(2) 类回落原文案；
+                // z= 常数式已由曲面入口接管，y= 由水平线入口接管）
+                if (hasAssign && (name == "x" || name == "y" || name == "z")) {
+                    lastError = "表达式不含 x，暂不绘制";
+                    return false;
+                }
+                if (hasAssign && !fnForm) {
+                    // 1.5.5 赋值式含用户函数调用（a=f(2)、b=2*f(2)+c1）：数值
+                    // 分支的 refs 循环只认数值/矩阵引用，UserCall 落此——建
+                    // 依随数值（左部标签，calc 经 fnApply 应用函数现定义）
+                    auto n = std::make_unique<GeoNumeric>();
+                    n->boolLike = body.isBoolLike();
+                    n->cmd = norm;
+                    n->isFree = false;
+                    n->calc = [body, fdeps, fndeps]() -> double {
+                        auto res = [fdeps](const std::string &nm) -> double {
+                            for (const auto &d : fdeps) {
+                                if (d.first == nm) return d.second->value;
+                            }
+                            return NAN;
+                        };
+                        auto fna = [fndeps](const std::string &nm,
+                                            double v) -> double {
+                            for (const auto &d : fndeps) {
+                                if (d.first == nm) return d.second->evalAt(v);
+                            }
+                            return NAN;
+                        };
+                        return body.evalResolved(0.0, res, fna);
+                    };
+                    for (const auto &d : fdeps) n->inputs.push_back(d.second);
+                    for (const auto &d : fndeps) n->inputs.push_back(d.second);
+                    n->update();
+                    made = std::move(n);
+                } else if (!lhsName.empty()) {
+                    // 1.5.5 常数函数 f(x)=3 / f(x)=a（GGB 口径：函数定义
+                    // 无论常数与否都成函数对象；滑条引用随动）
+                    auto f = std::make_unique<GeoFunction>();
+                    f->src = norm;
+                    f->body = body;
+                    f->refDeps = fdeps;
+                    f->fnDeps = fndeps;
+                    for (const auto &d : fdeps) f->inputs.push_back(d.second);
+                    for (const auto &d : fndeps) f->inputs.push_back(d.second);
+                    made = std::move(f);
+                    name = lhsName;
+                } else if (refsMode) {
+                    std::string ufn;
+                    Expr argE;
+                    if (body.rootUserCall(ufn, argE)) {
+                        // ④ 裸 f(2)：GGB 口径——函数图像上取点 (2, f(2))，
+                        // 依随 f 与实参引用随动（拖滑条/重定义级联）
+                        GeoFunction *fp = nullptr;
+                        for (const auto &d : fndeps) {
+                            if (d.first == ufn) { fp = d.second; break; }
+                        }
+                        auto pt = std::make_unique<GeoPoint>();
+                        pt->isFree = false;
+                        pt->pointSize = 4;
+                        pt->color = {0x64, 0x64, 0x64};
+                        pt->src = norm;
+                        if (fp != nullptr) pt->inputs.push_back(fp);
+                        for (const auto &d : fdeps) pt->inputs.push_back(d.second);
+                        if (fp != nullptr) {
+                            pt->calc = [argE, ufn, fp, fdeps, fndeps](GeoPoint *q) {
+                                auto res = [fdeps](const std::string &nm) -> double {
+                                    for (const auto &d : fdeps) {
+                                        if (d.first == nm) return d.second->value;
+                                    }
+                                    return NAN;
+                                };
+                                auto fna = [fndeps](const std::string &nm,
+                                                    double v) -> double {
+                                    for (const auto &d : fndeps) {
+                                        if (d.first == nm) return d.second->evalAt(v);
+                                    }
+                                    return NAN;
+                                };
+                                const double av = argE.evalResolved(0.0, res, fna);
+                                if (!std::isfinite(av)) return;
+                                const double fv = fp->evalAt(av);
+                                if (!std::isfinite(fv)) return;
+                                q->x = av;
+                                q->y = fv;
+                            };
+                        }
+                        pt->update();
+                        made = std::move(pt);
+                    } else {
+                        // ③ 裸数值：GGB 口径自动落 a=N——纯常数建自由数值，
+                        // 含引用建依随数值（拖滑条级联重算）；标签由 add()
+                        // 按数值池自动命名（a,b,…，GGB 裸数值同款）
+                        auto n = std::make_unique<GeoNumeric>();
+                        n->boolLike = body.isBoolLike();
+                        n->cmd = norm;
+                        if (fdeps.empty() && fndeps.empty()) {
+                            n->value = body.eval(0.0);
+                        } else {
+                            n->isFree = false;
+                            n->calc = [body, fdeps, fndeps]() -> double {
+                                auto res = [fdeps](const std::string &nm) -> double {
+                                    for (const auto &d : fdeps) {
+                                        if (d.first == nm) return d.second->value;
+                                    }
+                                    return NAN;
+                                };
+                                auto fna = [fndeps](const std::string &nm,
+                                                    double v) -> double {
+                                    for (const auto &d : fndeps) {
+                                        if (d.first == nm) return d.second->evalAt(v);
+                                    }
+                                    return NAN;
+                                };
+                                return body.evalResolved(0.0, res, fna);
+                            };
+                            for (const auto &d : fdeps) n->inputs.push_back(d.second);
+                            for (const auto &d : fndeps) n->inputs.push_back(d.second);
+                            n->update();
+                        }
+                        made = std::move(n);
+                    }
+                } else {
+                    // plain 常数裸输入：GGB 口径自动落 a=N（输入 3 → a=3）
+                    auto n = std::make_unique<GeoNumeric>();
+                    n->boolLike = body.isBoolLike();
+                    n->cmd = norm;
+                    n->value = body.eval(0.0);
+                    made = std::move(n);
+                }
+            } else {
+                auto f = std::make_unique<GeoFunction>();
+                f->src = norm;
+                f->body = body;
+                f->refDeps = fdeps;
+                f->fnDeps = fndeps;
+                for (const auto &d : fdeps) f->inputs.push_back(d.second);
+                for (const auto &d : fndeps) f->inputs.push_back(d.second);
+                made = std::move(f);
+                if (hasAssign && name.find('(') != std::string::npos) name = lhsName;
+            }
         }
     }
 
@@ -4891,9 +5428,11 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
     auto needPts = [&](size_t n) -> std::vector<GeoPoint *> {
         std::vector<GeoPoint *> pts;
         for (size_t i = 0; i < n && i < a.size(); ++i) {
-            GeoPoint *p = lookupPoint(a[i]);
+            // 1.5.5 点实参走 resolvePointArg：(x,y) 元组字面量实化（GGB
+            // 同款 Polygon((0,0),(2,0),(1,3))）；标签照旧
+            GeoPoint *p = resolvePointArg(a[i]);
             if (!p) {
-                lastError = "未找到点 " + a[i];
+                if (lastError.empty()) lastError = "未找到点 " + a[i];
                 return {};
             }
             pts.push_back(p);
@@ -5045,7 +5584,9 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
                     if (!tt.empty()) {
                         Expr e;
                         std::string err;
-                        if (!e.parse(tt, err)) {
+                        // 1.5.5 refs 模式：元素可引用数值对象（创建期现值
+                        // 快照，命令实参字面量静态口径不变）
+                        if (!e.parse(tt, err, std::string(), true)) {
                             lastError = err.empty() ? "矩阵元素无法解析: " + tt : err;
                             return nullptr;
                         }
@@ -5053,7 +5594,20 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
                             lastError = "矩阵元素不能含变量: " + tt;
                             return nullptr;
                         }
-                        const double v = e.eval(0.0);
+                        for (const std::string &rn : e.refs()) {
+                            if (dynamic_cast<GeoNumeric *>(lookup(rn)) == nullptr) {
+                                lastError = lookup(rn) != nullptr
+                                    ? "矩阵元素引用须为数值对象: " + rn
+                                    : "对象不存在: " + rn;
+                                return nullptr;
+                            }
+                        }
+                        const double v = e.evalResolved(0.0,
+                            [&](const std::string &nm) -> double {
+                                GeoNumeric *dn = dynamic_cast<GeoNumeric *>(
+                                    lookup(nm));
+                                return dn != nullptr ? dn->value : NAN;
+                            });
                         if (!std::isfinite(v)) {
                             lastError = "矩阵元素不是有限数: " + tt;
                             return nullptr;
@@ -5744,11 +6298,11 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         return true;
     }
     if (cmdLower == "circle" && a.size() == 2) {
-        GeoPoint *center = lookupPoint(a[0]);
+        GeoPoint *center = resolvePointArg(a[0]);
         if (!center) { lastError = "未找到点 " + a[0]; made = nullptr; return true; }
         auto c = std::make_unique<GeoCircle>();
         c->center = center;
-        if (GeoPoint *through = lookupPoint(a[1])) {
+        if (GeoPoint *through = resolvePointArg(a[1])) {
             c->through = through;
             c->inputs = { center, through };
         } else if (GeoNumeric *rn = dynamic_cast<GeoNumeric *>(lookup(a[1]))) {
@@ -5777,9 +6331,9 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
     // Cramer 解三点外心，法向=(Q−P)×(R−P) 归一，半径=|P−心|），依随三点
     // 重算；三点共线退化为 r=0。2D 点暂不支持
     if (cmdLower == "circle" && a.size() == 3) {
-        GeoPoint *p1 = lookupPoint(a[0]);
-        GeoPoint *p2 = lookupPoint(a[1]);
-        GeoPoint *p3 = lookupPoint(a[2]);
+        GeoPoint *p1 = resolvePointArg(a[0]);
+        GeoPoint *p2 = resolvePointArg(a[1]);
+        GeoPoint *p3 = resolvePointArg(a[2]);
         if (!p1 || !p2 || !p3) {
             lastError = "Circle 三点式需要（点, 点, 点）且对象须已存在";
             made = nullptr;
@@ -6111,9 +6665,9 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
     //（零辅助对象），calc 依随三顶点现值重解（2·d·(O−A)=|B|²−|A|² 二元
     // Cramer）；共线退化 radius=0（渲染/拾取自然跳过）
     if (cmdLower == "circumcircle" && a.size() == 3) {
-        GeoPoint *p1 = lookupPoint(a[0]);
-        GeoPoint *p2 = lookupPoint(a[1]);
-        GeoPoint *p3 = lookupPoint(a[2]);
+        GeoPoint *p1 = resolvePointArg(a[0]);
+        GeoPoint *p2 = resolvePointArg(a[1]);
+        GeoPoint *p3 = resolvePointArg(a[2]);
         if (!p1 || !p2 || !p3) {
             lastError = "Circumcircle 需要（点, 点, 点）且对象须已存在";
             made = nullptr;
@@ -6155,9 +6709,9 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
     // 1.2.0.4 Incircle(A, B, C)：内切圆——image 圆心=内心（对边长加权
     // barycentric），radius=内切半径 2·面积/周长；共线退化 radius=0
     if (cmdLower == "incircle" && a.size() == 3) {
-        GeoPoint *p1 = lookupPoint(a[0]);
-        GeoPoint *p2 = lookupPoint(a[1]);
-        GeoPoint *p3 = lookupPoint(a[2]);
+        GeoPoint *p1 = resolvePointArg(a[0]);
+        GeoPoint *p2 = resolvePointArg(a[1]);
+        GeoPoint *p3 = resolvePointArg(a[2]);
         if (!p1 || !p2 || !p3) {
             lastError = "Incircle 需要（点, 点, 点）且对象须已存在";
             made = nullptr;
@@ -6192,9 +6746,9 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
     }
     // 1.2.0.4 Centroid(A, B, C)：重心（依随点，均值闭包；共线仍定义）
     if (cmdLower == "centroid" && a.size() == 3) {
-        GeoPoint *p1 = lookupPoint(a[0]);
-        GeoPoint *p2 = lookupPoint(a[1]);
-        GeoPoint *p3 = lookupPoint(a[2]);
+        GeoPoint *p1 = resolvePointArg(a[0]);
+        GeoPoint *p2 = resolvePointArg(a[1]);
+        GeoPoint *p3 = resolvePointArg(a[2]);
         if (!p1 || !p2 || !p3) {
             lastError = "Centroid 需要（点, 点, 点）且对象须已存在";
             made = nullptr;
@@ -6220,9 +6774,9 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
     // 1.2.0.4 Orthocenter(A, B, C)：垂心=H=A+B+C−2·O（外心现值代入，欧拉
     // 恒等式）；共线（外心无解）→ NaN 未定义
     if (cmdLower == "orthocenter" && a.size() == 3) {
-        GeoPoint *p1 = lookupPoint(a[0]);
-        GeoPoint *p2 = lookupPoint(a[1]);
-        GeoPoint *p3 = lookupPoint(a[2]);
+        GeoPoint *p1 = resolvePointArg(a[0]);
+        GeoPoint *p2 = resolvePointArg(a[1]);
+        GeoPoint *p3 = resolvePointArg(a[2]);
         if (!p1 || !p2 || !p3) {
             lastError = "Orthocenter 需要（点, 点, 点）且对象须已存在";
             made = nullptr;
@@ -9969,6 +10523,173 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         out->cmdArgs = { a[0] };
         if (a.size() == 2) out->cmdArgs.push_back(a[1]);
         out->inputs = { f };
+        made = std::move(out);
+        return true;
+    }
+    // ---------- 1.5.5 Solve(方程[, 变量])：实数解数值列表 ----------
+    // 官方 Solve 命令收口（此前 skipped 记账）。多项式方程走 DK 精解
+    //（复根滤虚部≈0 取实根升序）；超越方程区间扫描 [-30,30] 变号+二分。
+    // 输出数值列表 {2, -2}（无符号解算能力，数值解口径）。方程含滑条引用
+    // / 用户函数调用时 refs 模式解析，依随重算（拖滑条解随动）。多变量
+    // 方程组不支持（官方组形式维持 skipped 口径）
+    if (cmdLower == "solve" && (a.size() == 1 || a.size() == 2)) {
+        const std::string &eq = a[0];
+        std::string varName = a.size() == 2 ? a[1] : "x";
+        bool varOk = !varName.empty()
+            && (isalpha((unsigned char)varName[0]) || IsGreekAt(varName, 0));
+        for (size_t vi = 0; varOk && vi < varName.size(); ++vi) {
+            const char vc = varName[vi];
+            if (!isalnum((unsigned char)vc) && vc != '_') varOk = false;
+        }
+        if (!varOk) {
+            lastError = "求解变量须为标识符: " + varName;
+            made = nullptr;
+            return true;
+        }
+        // 顶层 '=' 拆分（引号/括号感知；无等号视为 式=0）
+        size_t eqp = std::string::npos;
+        {
+            int d2 = 0;
+            bool inQ2 = false;
+            for (size_t ci = 0; ci < eq.size(); ++ci) {
+                const char c2 = eq[ci];
+                if (inQ2) {
+                    if (c2 == '"') inQ2 = false;
+                    continue;
+                }
+                if (c2 == '"') { inQ2 = true; continue; }
+                if (c2 == '(') ++d2;
+                else if (c2 == ')') --d2;
+                else if (c2 == '=' && d2 == 0) { eqp = ci; break; }
+            }
+        }
+        std::string lhsS, rhsS;
+        if (eqp != std::string::npos) {
+            lhsS = Trim(eq.substr(0, eqp));
+            rhsS = Trim(eq.substr(eqp + 1));
+        } else {
+            lhsS = Trim(eq);
+            rhsS = "0";
+        }
+        if (lhsS.empty() || rhsS.empty()) {
+            lastError = "方程格式须为 左式=右式: " + eq;
+            made = nullptr;
+            return true;
+        }
+        // 变量≠x：整标识符替换为 x（词边界感知，希腊变量同支持）
+        if (varName != "x") {
+            lhsS = ReplaceIdent(lhsS, varName, "x");
+            rhsS = ReplaceIdent(rhsS, varName, "x");
+        }
+        const std::string comb = "(" + lhsS + ")-(" + rhsS + ")";
+        Expr fx;
+        std::string serr;
+        if (!fx.parse(comb, serr, std::string(), true)) {
+            lastError = serr.empty() ? "方程无法解析: " + eq : serr;
+            made = nullptr;
+            return true;
+        }
+        if (fx.containsY()) {
+            lastError = "暂仅支持单变量方程: " + eq;
+            made = nullptr;
+            return true;
+        }
+        if (!fx.containsX()) {
+            lastError = "方程不含未知数: " + eq;
+            made = nullptr;
+            return true;
+        }
+        // 引用解析：滑条/数值随动、用户函数调用随定义（复函数不支持）
+        std::vector<std::pair<std::string, GeoNumeric *>> sdeps;
+        std::vector<std::pair<std::string, GeoFunction *>> sfns;
+        bool unres = false;
+        std::string badNm;
+        bool missNm = false;
+        for (const std::string &rn : fx.refs()) {
+            GeoElement *ge = lookup(rn);
+            GeoNumeric *dn = dynamic_cast<GeoNumeric *>(ge);
+            if (dn != nullptr) { sdeps.emplace_back(rn, dn); continue; }
+            GeoFunction *gf = dynamic_cast<GeoFunction *>(ge);
+            if (gf != nullptr && !gf->isCx && gf->definable()) {
+                sfns.emplace_back(rn, gf);
+                continue;
+            }
+            unres = true;
+            badNm = rn;
+            missNm = ge == nullptr;
+            break;
+        }
+        if (unres) {
+            lastError = missNm ? "对象不存在: " + badNm
+                               : "方程引用须为数值或函数: " + badNm;
+            made = nullptr;
+            return true;
+        }
+        // 求根核心（calc 闭包共用）：栈上匿名函数承接 refs 求值
+        //（evalAt 内解析滑条现值/函数现定义），多项式 DK 精解、超越扫描
+        auto solveRoots = [fx, sdeps, sfns](std::vector<double> &out) {
+            out.clear();
+            GeoFunction tmpF;
+            tmpF.body = fx;
+            tmpF.refDeps = sdeps;
+            tmpF.fnDeps = sfns;
+            std::vector<double> c0;
+            if (PolyCoeffsFromFn(&tmpF, c0)) {
+                std::vector<CxVal> cr;
+                if (PolyRootsDK(c0, cr)) {
+                    for (const CxVal &r : cr) {
+                        if (std::fabs(r.im) < 1e-7 && std::isfinite(r.re)) {
+                            out.push_back(r.re);
+                        }
+                    }
+                    std::sort(out.begin(), out.end());
+                }
+            } else {
+                // 超越：区间扫描变号 + 二分（Root 同款）
+                const double LO = -30.0, HI = 30.0;
+                const int N = 600;
+                auto ev = [&tmpF](double x) -> double { return tmpF.evalAt(x); };
+                double fa = ev(LO);
+                for (int i = 1; i <= N; ++i) {
+                    const double x = LO + (HI - LO) * i / N;
+                    const double fxx = ev(x);
+                    if (std::isfinite(fa) && std::isfinite(fxx)
+                        && (fa <= 0) != (fxx <= 0)) {
+                        double a2 = LO + (HI - LO) * (i - 1) / N, b2 = x;
+                        double fb = fxx;
+                        for (int it = 0; it < 80; ++it) {
+                            const double mid = 0.5 * (a2 + b2);
+                            const double fm = ev(mid);
+                            if (!std::isfinite(fm)) break;
+                            if ((fa <= 0) != (fm <= 0)) { b2 = mid; fb = fm; }
+                            else { a2 = mid; fa = fm; }
+                        }
+                        out.push_back(0.5 * (a2 + b2));
+                    }
+                    if (std::isfinite(fxx)) fa = fxx;
+                }
+            }
+            // 升序去重（相对容差）
+            std::sort(out.begin(), out.end());
+            std::vector<double> dd;
+            for (double v : out) {
+                if (!dd.empty()
+                    && std::fabs(v - dd.back())
+                        < 1e-6 * std::max(1.0, std::fabs(v))) {
+                    continue;
+                }
+                dd.push_back(v);
+            }
+            out.swap(dd);
+        };
+        auto out = std::make_unique<GeoList>();
+        out->calc = [solveRoots](GeoList *g) { solveRoots(g->values); };
+        out->update();
+        out->cmdName = "Solve";
+        out->cmdArgs = { a[0] };
+        if (a.size() == 2) out->cmdArgs.push_back(a[1]);
+        for (const auto &d : sdeps) out->inputs.push_back(d.second);
+        for (const auto &d : sfns) out->inputs.push_back(d.second);
         made = std::move(out);
         return true;
     }
@@ -14610,6 +15331,32 @@ GeoPoint *Kernel::lookupPoint(const std::string &label) const
     return e && e->type() == GeoType::Point ? static_cast<GeoPoint *>(e) : nullptr;
 }
 
+// 1.5.5 命令点实参解析（resolveFunctionArg 同构）：标签命中即回；未命中
+// 且实参为 (x,y) 点元组字面量时经 inputImpl 实化为匿名点（自动命名进构造
+// 列表，GGB 同款 Polygon((0,0),(2,0),(1,3))）再取标签。实化失败返回
+// nullptr（lastError 由 inputImpl 填，调用方维持原报错文案）
+GeoPoint *Kernel::resolvePointArg(const std::string &arg)
+{
+    if (GeoPoint *p = lookupPoint(arg)) return p;
+    std::string t1, t2;
+    if (arg.size() < 5 || arg.front() != '(' || arg.back() != ')'
+        || !ParsePointTupleExpr(arg, t1, t2) || inputDepth_ >= 3) {
+        return nullptr;
+    }
+    const bool carryOn = traceCarryOn_;
+    const std::vector<double> carryBuf = traceCarryBuf_;
+    ++inputDepth_;
+    const bool ok = inputImpl(arg);
+    --inputDepth_;
+    traceCarryOn_ = carryOn;
+    traceCarryBuf_ = carryBuf;
+    if (!ok || lastAddedLabel_.empty()) {
+        if (lastError.empty()) lastError = "点元组实参创建失败: " + arg;
+        return nullptr;
+    }
+    return lookupPoint(lastAddedLabel_);
+}
+
 // 六十八包④：命令函数实参解析（GGB 语义对齐）。函数命令（Derivative/
 // Integral/Root/Extremum/Simplify…）的函数槽此前只认「已定义函数对象」，
 // 直接填表达式 Integral(x^2, 1, 6) 报「需要（函数）」——GGB 支持表达式
@@ -17689,6 +18436,29 @@ static void CopyGeoState(GeoElement *dst, GeoElement *src)
             d->calc = s->calc;
             d->points = s->points;
             d->pointRefs = s->pointRefs;
+            // 1.5.5 补：矩阵维度此前 redefine 拷贝丢失（M={{…}} 重定义摊平）
+            d->isMatrix = s->isMatrix;
+            d->mrows = s->mrows;
+            d->mcols = s->mcols;
+            // 1.5.5 嵌套列表深拷（ownSubs 递归、subs 指针按位次重建）
+            d->ownSubs.clear();
+            for (const auto &o : s->ownSubs) {
+                d->ownSubs.push_back(std::make_unique<GeoList>());
+                d->ownSubs.back()->deepCopyFrom(*o);
+            }
+            d->subs.clear();
+            for (GeoList *sp : s->subs) {
+                bool matched = false;
+                for (size_t j = 0; j < s->ownSubs.size(); ++j) {
+                    if (sp == s->ownSubs[j].get()) {
+                        d->subs.push_back(d->ownSubs[j].get());
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) d->subs.push_back(sp);
+            }
+            d->subPos = s->subPos;
             break;
         }
         case GeoType::Text: {

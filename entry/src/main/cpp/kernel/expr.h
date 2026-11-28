@@ -52,6 +52,12 @@ public:
     // 带 Ref 求值：resolve(名字) 返回对象当前值；解析失败/无 resolver 时 Ref=NaN
     double evalResolved(double x,
                         const std::function<double(const std::string &)> &resolve) const;
+    // 1.5.5 用户函数调用求值：同上，另以 fnApply(函数名, 实参值) 解析
+    // UserCall 节点（f(2) → 调用方回填 GeoFunction 求值）；无 fnApply 时
+    // UserCall=NaN（旧路径对含 UserCall 的树透明降级）
+    double evalResolved(double x,
+                        const std::function<double(const std::string &)> &resolve,
+                        const std::function<double(const std::string &, double)> &fnApply) const;
     // 两变量 + Ref 求值（1.0.7.1 链式不等式区域的滑条引用条件）
     double evalXYResolved(double x, double y,
                           const std::function<double(const std::string &)> &resolve) const;
@@ -74,8 +80,14 @@ public:
     bool containsY() const { return hasY_; }
     bool empty() const { return !root_; }
     const std::string &text() const { return text_; }
-    // refs 模式解析出的对象标签（按首次出现序、去重；非 refs 模式为空）
+    // refs 模式解析出的对象标签（按首次出现序、去重；非 refs 模式为空）。
+    // 1.5.5 UserCall 的函数名一并记入 refs（调用方据此校验函数存在）
     const std::vector<std::string> &refs() const { return refs_; }
+    // 1.5.5 refs 模式解析出的用户函数调用名（f(2) 的 f；按首次出现序去重）
+    const std::vector<std::string> &fnCalls() const { return fnCalls_; }
+    // 1.5.5 树根是否为单参用户函数调用（裸 f(2) 建图上点判定）；命中填
+    // 函数名，并把实参子树深拷进 argOut 供独立求值
+    bool rootUserCall(std::string &name, Expr &argOut) const;
     // 表达式是否为一次式 k*x+m（常数式 k=0 也算）；成功填 k/m
     bool linearCoef(double &k, double &m) const;
     // 顶层是否为比较/逻辑节点（1.0.6.4 布尔对象标记：代数区显示 true/false）
@@ -93,6 +105,7 @@ private:
     bool hasY_ = false;
     std::string text_;
     std::vector<std::string> refs_;
+    std::vector<std::string> fnCalls_;
 };
 
 // 命令调用名判定（expr.cpp 内 tryCommand 全集小写表）：表达式解析用它
