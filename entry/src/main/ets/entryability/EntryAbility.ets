@@ -1,4 +1,5 @@
 import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { preferences } from '@kit.ArkData';
 import { webview } from '@kit.ArkWeb';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -98,6 +99,25 @@ export default class EntryAbility extends UIAbility {
 
   onConfigurationUpdate(newConfig: Configuration): void {
     this.syncColorMode(newConfig.colorMode);
+    // 1.5.4：全屏铺展后画布顶入状态栏区，状态栏内容色随主题（设置页切换
+    // 外观经 setColorMode 触发本回调）
+    this.applySystemBarTheme();
+  }
+
+  // 1.5.4：状态栏内容色随有效深浅（浅色画布配深色内容、深色画布配浅色
+  // 内容）。onWindowStageCreate（冷启动/铺满成功后）与 onConfigurationUpdate
+  // （系统/应用主题切换）调用
+  private applySystemBarTheme(): void {
+    try {
+      window.getLastWindow(this.context).then((w: window.Window) => {
+        const dark = AppStorage.get<boolean>('ui.dark') === true;
+        w.setWindowSystemBarProperties({
+          statusBarContentColor: dark ? '#F2F3F5' : '#1C1C1F'
+        });
+      }).catch((_e: BusinessError) => {
+      });
+    } catch (_e) {
+    }
   }
 
   onDestroy(): void {
@@ -108,20 +128,47 @@ export default class EntryAbility extends UIAbility {
     // Main window is created, set main page for this ability
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onWindowStageCreate');
 
-    // 第十九包①：导航条（手势条/三键栏）高度 → AppStorage 'ui.navBottomVp'。
-    // 页面默认不铺到窗口底（导航条避让区悬空），而 TextInput.customKeyboard
-    // 浮层锚在窗口底——键盘避让目标必须按「键盘上沿相对页面底 =
-    // 键盘高 − 导航条高」反解（CanvasView.applyKbSpacer 消费）。异常时按 0
-    // 兜底（PC/悬浮窗无导航条，行为同旧目标）
+    // 1.5.4（真机复核）：窗口全屏铺展——应用最上/最下的系统避让区黑边消除：
+    // 画布向上拓展进状态栏区，底栏背景色下沉导航条区（按钮位不变）。
+    // 铺满后「页面底 = 窗口底」，第十九包①键盘反解的导航条差额
+    // 'ui.navBottomVp' 归 0（mathKbOverlay 下探平移、applyKbSpacer 折算、
+    // 滑动条避让管线同源消费，全部自洽归零）；状态栏高度存
+    // 'ui.statusTopVp' 供画布浮层按钮/指令面板顶栏/次级页顶栏下移避让，
+    // 导航条实高存 'ui.navPadVp' 供面板类底部内边距延色。
+    // 铺满失败（部分 PC/自由窗口受限）时维持旧避让布局：navBottomVp
+    // 回填查询值、statusTopVp 置 0，行为与 1.5.3 全等
     try {
       const mainWin = windowStage.getMainWindowSync();
-      const nav = mainWin.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
       const den = display.getDefaultDisplaySync().densityPixels;
-      AppStorage.setOrCreate('ui.navBottomVp',
-        Math.round((nav.bottomRect.height / den) * 10) / 10);
+      let navVp = 0;
+      let statusVp = 0;
+      try {
+        const nav = mainWin.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
+        navVp = Math.round((nav.bottomRect.height / den) * 10) / 10;
+      } catch (err) {
+        hilog.warn(DOMAIN, 'testTag', 'navIndicator query failed. %{public}s', JSON.stringify(err));
+      }
+      try {
+        const sys = mainWin.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+        statusVp = Math.round((sys.topRect.height / den) * 10) / 10;
+      } catch (err) {
+        hilog.warn(DOMAIN, 'testTag', 'statusBar query failed. %{public}s', JSON.stringify(err));
+      }
+      AppStorage.setOrCreate('ui.navPadVp', navVp);
+      mainWin.setWindowLayoutFullScreen(true).then(() => {
+        AppStorage.setOrCreate('ui.statusTopVp', statusVp);
+        AppStorage.setOrCreate('ui.navBottomVp', 0);
+        this.applySystemBarTheme();
+      }).catch((_e: BusinessError) => {
+        AppStorage.setOrCreate('ui.statusTopVp', 0);
+        AppStorage.setOrCreate('ui.navBottomVp', navVp);
+        hilog.warn(DOMAIN, 'testTag', '%{public}s', 'layoutFullScreen failed, keep legacy avoid layout');
+      });
     } catch (err) {
       AppStorage.setOrCreate('ui.navBottomVp', 0);
-      hilog.warn(DOMAIN, 'testTag', 'navIndicator query failed. %{public}s', JSON.stringify(err));
+      AppStorage.setOrCreate('ui.statusTopVp', 0);
+      AppStorage.setOrCreate('ui.navPadVp', 0);
+      hilog.warn(DOMAIN, 'testTag', 'fullscreen setup failed. %{public}s', JSON.stringify(err));
     }
 
     windowStage.loadContent('pages/Index', (err) => {

@@ -1943,7 +1943,9 @@ export struct CanvasView {
     .width('100%')
     .padding({
       left: 14, right: 14, top: 12,
-      bottom: 12
+      // 1.5.4：底部内边距延到导航条区——卡片铺满后钉屏幕底，手势条悬在
+      // 内边距带里，不压键盘按键
+      bottom: 12 + this.navPadVp
     })
     .backgroundColor(Theme.drawer(this.dark))
     .borderRadius({ topLeft: 14, topRight: 14 })
@@ -2747,6 +2749,11 @@ export struct CanvasView {
   // 三十六包：数据区/表格编辑会话期注册的面板键盘处理束（onKbHooks 回写；
   // null=无会话）。滑动条/代数输入行逻辑在宿主，分发时直连不经此处
   private sheetKbHooks: MathKbHooks | null = null;
+  // 1.5.4：窗口全屏铺展后——状态栏高度（画布浮层/指令面板顶栏下移避让）
+  // 与导航条实高（底栏背景延色进导航条区，按钮位不变）。键盘反解差额
+  // navBottomVp 铺满后归 0（EntryAbility 维护），本组件只读
+  @StorageProp('ui.statusTopVp') statusTopVp: number = 0;
+  @StorageProp('ui.navPadVp') navPadVp: number = 0;
   private tableKbHooks: MathKbHooks | null = null;
   // 页面总高（vp，根 onAreaChange 维护）：键盘避让实测基准。四十三包：
   // @Watch 兼作 ⌨ 切回自带的第二挂行条件——kbH 归零可能是 IME 隐藏动画
@@ -3200,7 +3207,7 @@ export struct CanvasView {
             // 弹出；PC 物理键盘输入不受影响
         }
         .width('100%')
-        .padding({ left: 12, right: 14, top: 8, bottom: 8 })
+        .padding({ left: 12, right: 14, top: 8 + this.statusTopVp, bottom: 8 })
 
         // 主体：无查询无分类 → 分类列表；否则命令列表
         if (this.commandQuery.trim().length === 0 && this.commandCat.length === 0) {
@@ -5021,10 +5028,15 @@ export struct CanvasView {
           // 键盘上沿露出来（自带键盘态卡片更高正好盖住，故只在系统键盘下
           // 可见）。隐藏对齐两种键盘形态；外包 Column 保位（布局高度不变，
           // 关弹窗无跳动），点击由 scrim 拦截
+          // 1.5.4（真机复核②）：底栏色下沉导航条区——窗口铺满后整页至屏幕
+          // 底，底栏背景延到导航条避让区（下黑边消失），底栏内容仍托在
+          // 导航条区上方、按钮位不变
           Column() {
             this.bottomBar()
           }
           .width('100%')
+          .backgroundColor(Theme.panel(this.dark))
+          .padding({ bottom: this.navPadVp })
           .opacity(this.toolAskKind === '' ? 1 : 0)
         }
         .width('100%')

@@ -47,6 +47,8 @@ export struct CanvasStage {
   // 反馈②：左上角 ☰ ↶ ↷ 浮层（撤销栈状态由宿主直传，动作回调回宿主）
   @Prop canUndo: boolean = false;
   @Prop canRedo: boolean = false;
+  // 1.5.4：窗口全屏铺展后画布顶入状态栏区——左上浮层按钮组/提示条下移避让
+  @StorageProp('ui.statusTopVp') statusTopVp: number = 0;
   onMenuAct: () => void = () => {};
   onUndoAct: () => void = () => {};
   onRedoAct: () => void = () => {};
@@ -485,7 +487,7 @@ export struct CanvasStage {
           .backgroundColor(this.dark ? 'rgba(42,45,49,0.92)' : 'rgba(255,255,255,0.92)')
           .borderRadius(6)
           .constraintSize({ maxWidth: this.vpW > 16 ? this.vpW - 16 : 300 })
-          .position({ x: 8, y: 58 })
+          .position({ x: 8, y: 58 + this.statusTopVp })
       }
       // 反馈②：☰ ↶ ↷ 按钮组浮于画布左上角（真机反馈①：自右上角改到左上，
       // 上游 同位；缩放按钮同款圆形样式）。
@@ -578,7 +580,7 @@ export struct CanvasStage {
               }
             })
         }
-        .position({ x: 10, y: 10 })
+        .position({ x: 10, y: 10 + this.statusTopVp })
       }
       if (this.objMenuShow) {
         // 长按对象菜单（上游 长按语义：显隐 / 删除）

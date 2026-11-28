@@ -20,6 +20,8 @@ export struct View3D {
   @Prop dark: boolean = false;
   // 宿主变更信号（输入/删除/滑条动画）→ 重取 3D 帧
   @StorageProp('view3dRefresh') @Watch('onRefreshBump') refreshGen: number = 0;
+  // 1.5.4：窗口全屏铺展后画布顶入状态栏区——左上浮层按钮组/提示条下移避让
+  @StorageProp('ui.statusTopVp') statusTopVp: number = 0;
   // 画布 vp 尺寸（左上按钮/右下缩放钮定位用）
   @State private vpW: number = 0;
   @State private vpH: number = 0;
@@ -582,7 +584,7 @@ export struct View3D {
               }
             })
         }
-        .position({ x: 10, y: 10 })
+        .position({ x: 10, y: 10 + this.statusTopVp })
       }
 
       // 左上提示条（交互说明；1.1.0.6② 移到按钮组下方，与 2D toolHint 同位）
@@ -594,7 +596,7 @@ export struct View3D {
         .borderRadius(6)
         .backgroundColor(this.dark ? 'rgba(42,45,49,0.92)' : 'rgba(255,255,255,0.92)')
         .constraintSize({ maxWidth: this.vpW > 16 ? this.vpW - 16 : 300 })
-        .position({ x: 10, y: 58 })
+        .position({ x: 10, y: 58 + this.statusTopVp })
 
       // 1.1.3.12 视图预设钮（缩放钮左侧竖排四枚）：标准/俯视/正视/侧视
       if (this.vpW > 200 && this.vpH > 260) {

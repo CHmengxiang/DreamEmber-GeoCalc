@@ -56,6 +56,10 @@ struct Index {
   // 默认输入方式：0=系统键盘 1=自带键盘（持久化，Ability 启动时恢复；
   // 第十五包②：默认改 1=自带键盘）
   @StorageLink('opt.inputMethod') private inputMethodOpt: number = 1;
+  // 1.5.4：窗口全屏铺展（EntryAbility）——菜单抽屉顶入状态栏区需顶栏下移，
+  // 底部面板（设置/隐私告知）沉入导航条区需底部内边距延色
+  @StorageProp('ui.statusTopVp') private statusTopVp: number = 0;
+  @StorageProp('ui.navPadVp') private navPadVp: number = 0;
   // 反馈②：页面顶栏删除，☰ ↶ ↷ 移至 CanvasStage 画布右上浮层；撤销状态
   // 真源在 CanvasView（@Prop 直传），菜单请求经 CanvasView.onMenuRequest 回调
   // 打开本页抽屉（打开时顺带打点 evt.dismissKb 收键盘）
@@ -425,7 +429,7 @@ struct Index {
         .margin({ top: 20, bottom: 8 })
       }
       .width(this.isWide ? '60%' : '100%')
-      .padding({ left: 20, right: 20, bottom: 28 })
+      .padding({ left: 20, right: 20, bottom: 28 + this.navPadVp })
       .borderRadius({ topLeft: 16, topRight: 16 })
       .backgroundColor(this.cSurface())
       .alignItems(HorizontalAlign.Start)
@@ -486,7 +490,7 @@ struct Index {
             .fontWeight(FontWeight.Bold)
             .fontColor(this.cTitle())
             .width('100%')
-            .padding({ left: 20, top: 24, bottom: 4 })
+            .padding({ left: 20, top: 24 + this.statusTopVp, bottom: 4 })
           Text('原生几何画板')
             .fontSize(11)
             .fontColor(this.cFaint())
@@ -578,11 +582,13 @@ struct Index {
 
           // 三十八轮：页脚声明改事实表述（早期 Web 方案遗留文案已撤，现应用
           // 零第三方代码；开源地址见「关于」页）
+          // 1.5.4（真机复核）：非方角屏底部圆角会裁到「关于」行文案——页脚
+          // 底部留出导航条高度的空白（PC/方角无导航条时为 0，无变化）
           Text('原创独立开发 · 源码按 GPL-3.0 协议开源\n基于开源 CAS 库 giac（GPL-3.0+）')
             .fontSize(10)
             .fontColor(this.dark ? '#5F646B' : '#AAAAAA')
             .width('100%')
-            .padding({ left: 20, top: 16, bottom: 20 })
+            .padding({ left: 20, top: 16, bottom: 20 + this.navPadVp })
             }
           }
           .scrollBar(BarState.Auto)
@@ -707,7 +713,7 @@ struct Index {
             this.inputMethodRow()
           }
           .width(this.isWide ? '60%' : '100%')
-          .padding({ left: 16, right: 16, top: 14, bottom: 24 })
+          .padding({ left: 16, right: 16, top: 14, bottom: 24 + this.navPadVp })
           .borderRadius({ topLeft: 16, topRight: 16 })
           .backgroundColor(this.cSurface())
         }

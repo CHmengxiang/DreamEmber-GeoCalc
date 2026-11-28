@@ -93,6 +93,8 @@ const POLICY_SECTIONS: PolicySection[] = [
 @Component
 struct Privacy {
   @StorageProp('ui.dark') private dark: boolean = false;
+  // 1.5.4：窗口全屏铺展后页面顶入状态栏区——顶栏整体下移避让
+  @StorageProp('ui.statusTopVp') private statusTopVp: number = 0;
 
   private cPage(): string {
     return this.dark ? '#17181A' : '#FFFFFF';
@@ -196,6 +198,7 @@ struct Privacy {
     }
     .width('100%')
     .height('100%')
+    .padding({ top: this.statusTopVp })
     .backgroundColor(this.cPage())
   }
 }

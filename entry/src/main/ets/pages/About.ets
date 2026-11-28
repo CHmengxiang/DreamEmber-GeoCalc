@@ -22,6 +22,8 @@ const PRIVACY_URL =
 @Component
 struct About {
   @StorageProp('ui.dark') private dark: boolean = false;
+  // 1.5.4：窗口全屏铺展后页面顶入状态栏区——顶栏整体下移避让
+  @StorageProp('ui.statusTopVp') private statusTopVp: number = 0;
   @State private verText: string = '';
 
   aboutToAppear(): void {
@@ -256,6 +258,7 @@ struct About {
     }
     .width('100%')
     .height('100%')
+    .padding({ top: this.statusTopVp })
     .backgroundColor(this.cPage())
   }
 }
