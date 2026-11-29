@@ -15335,7 +15335,7 @@ GeoPoint *Kernel::lookupPoint(const std::string &label) const
 // 且实参为 (x,y) 点元组字面量时经 inputImpl 实化为匿名点（自动命名进构造
 // 列表，GGB 同款 Polygon((0,0),(2,0),(1,3))）再取标签。实化失败返回
 // nullptr（lastError 由 inputImpl 填，调用方维持原报错文案）
-GeoPoint *Kernel::resolvePointArg(const std::string &arg)
+GeoPoint *Kernel::resolvePointArg(std::string &arg)
 {
     if (GeoPoint *p = lookupPoint(arg)) return p;
     std::string t1, t2;
@@ -15354,6 +15354,9 @@ GeoPoint *Kernel::resolvePointArg(const std::string &arg)
         if (lastError.empty()) lastError = "点元组实参创建失败: " + arg;
         return nullptr;
     }
+    // 1.5.5 实化回写：arg 槽位换成具体标签——cmdArgs 存标签（XML 重放
+    // 按标签平铺重建，不再重复实化）
+    arg = lastAddedLabel_;
     return lookupPoint(lastAddedLabel_);
 }
 
@@ -24870,9 +24873,29 @@ std::string Kernel::getXml() const
             AppendCommandXml(o, *p);   // Midpoint/Intersect/变换像等依随点
             if (p->cmdName.empty() && !p->src.empty()) {
                 // 148包 表达式复数点：exp 原文重放（复通道自动重建），
-                // element 仅样式（xmlElement 已存在标签只刷样式）
+                // element 仅样式（xmlElement 已存在标签只刷样式）。
+                // 1.5.5 图上点 f(2)：exp 为「标识符(…)」单参调用形态时补
+                // type="point"——无标记重放 "A=f(2)" 会落数值赋值（图上点
+                // 语义须保）；复数点等其它形态不带标记走赋值原路
+                std::string ptType;
+                {
+                    const std::string &s = p->src;
+                    const size_t op = s.find('(');
+                    if (op != std::string::npos && op > 0 && s.back() == ')'
+                        && s.find('=') == std::string::npos) {
+                        bool idOk = isalpha((unsigned char)s[0])
+                            || IsGreekAt(s, 0);
+                        for (size_t ci = 1; idOk && ci < op; ++ci) {
+                            const char cc = s[ci];
+                            if (!isalnum((unsigned char)cc) && cc != '_') {
+                                idOk = false;
+                            }
+                        }
+                        if (idOk) ptType = " type=\"point\"";
+                    }
+                }
                 o += "<expression label=\"" + XmlEsc(p->label) + "\" exp=\""
-                   + XmlEsc(p->src) + "\"/>\n";
+                   + XmlEsc(p->src) + "\"" + ptType + "/>\n";
             }
             AppendElementHead(o, *p, "point");
             // 1.0.8.1 三维点 z 实存（官方 GGB 同位：2D 点 z=1 齐次权，z≠1 即
@@ -25781,6 +25804,18 @@ bool Kernel::setXml(const std::string &xml, int *skippedOut)
         const bool textLit = exp.size() >= 2
             && exp.front() == '"' && exp.back() == '"';
         std::string src = exp;
+        // 1.5.5 图上点（f(2) 形态，写侧 type="point"）：裸重建自动命名 →
+        // rename 对齐标签——"A=f(2)" 赋值式重放会落数值赋值（1.5.5 输入层
+        // 语义），图上点语义须在此保住
+        if (type == "point" && !label.empty()
+            && exp.find('=') == std::string::npos) {
+            const bool okP = input(exp);
+            const std::string madeL = lastAddedLabel_;
+            if (okP && !madeL.empty() && madeL != label) {
+                rename(madeL, label);
+            }
+            return lookup(label) != nullptr;
+        }
         if (!label.empty() && exp.find('=') == std::string::npos) {
             if (textLit) {
                 // 字符串字面量：表达式层无字符串，经 Text() 命令重建

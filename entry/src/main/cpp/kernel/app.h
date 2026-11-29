@@ -322,10 +322,11 @@ public:
 
     // 1.5.5 命令点实参解析（resolveFunctionArg 同构）：标签命中即回；未
     // 命中且实参为 (x,y) 点元组字面量时实化为匿名点（自动命名进构造列表，
-    // GGB 同款）再取。仅接入无自有元组语义的点参命令（needPts 与圆/三点
-    // 族）；line/segment/ray/vector 等带字面量端点分支的命令维持
+    // GGB 同款）再取，arg 槽位回写标签（cmdArgs/XML 重放按标签平铺）。
+    // 仅接入无自有元组语义的点参命令（needPts 与圆/三点族）；
+    // line/segment/ray/vector 等带字面量端点分支的命令维持
     // lookupPoint 原语义（probe_1083/1087 契约）
-    GeoPoint *resolvePointArg(const std::string &arg);
+    GeoPoint *resolvePointArg(std::string &arg);
 
     // N4 .ggb 读写：构造列表 ⇄ GeoGebra 兼容 XML（子集；N5 起含射线/向量/
     // 多边形/角/滑动条/交点/变换像，命令经 cmdName/cmdArgs 通用重放）
