@@ -5385,6 +5385,11 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         }
         if (!nameOk || (!IsCommandCallName(s.substr(0, op))
                         && !isMacroName(s.substr(0, op)))) continue;
+        // 1.5.6 If 是表达式级函数（实参为条件/分支表达式而非对象标签），
+        // 实化会拿表达式里的符号硬查对象——循环变量场景必败
+        //（Sequence(If(k>2,1,0),k,1,4)）。表达式级命令不走进嵌套实化通道，
+        // 原样交命令分支自 parse（Sequence 分支 refs 解析吃 If 体）
+        if (ToLower(s.substr(0, op)) == "if") continue;
         if (inputDepth_ >= 3) {
             lastError = "嵌套实参过深（上限三层）: " + s.substr(0, op);
             return false;
@@ -6339,9 +6344,44 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
             made = nullptr;
             return true;
         }
-        if (!(p1->is3D && p2->is3D && p3->is3D)) {
-            lastError = "Circle 三点式暂支持三维点";
-            made = nullptr;
+        if (p1->is3D || p2->is3D || p3->is3D) {
+            if (!(p1->is3D && p2->is3D && p3->is3D)) {
+                lastError = "Circle 三点式需要同维点（全二维或全三维）";
+                made = nullptr;
+                return true;
+            }
+        } else {
+            // 1.5.6 2D 三点式：过三点的外接圆（同 Circumcircle 算法，
+            // image 缓存圆心，零辅助对象）；三点共线退化为 r=0
+            auto cc = std::make_unique<GeoCircle>();
+            cc->image = true;
+            GeoPoint *q1 = p1, *q2 = p2, *q3 = p3;
+            cc->calc = [q1, q2, q3](GeoCircle *g) {
+                const double d1x = q2->x - q1->x, d1y = q2->y - q1->y;
+                const double d2x = q3->x - q1->x, d2y = q3->y - q1->y;
+                const double det = 2.0 * (d1x * d2y - d1y * d2x);
+                if (fabs(det) < 1e-12) {
+                    g->radius = 0;
+                    return;
+                }
+                const double m1 = q2->x * q2->x + q2->y * q2->y
+                    - q1->x * q1->x - q1->y * q1->y;
+                const double m2 = q3->x * q3->x + q3->y * q3->y
+                    - q1->x * q1->x - q1->y * q1->y;
+                const double b1 = m1 - 2.0 * (d1x * q1->x + d1y * q1->y);
+                const double b2 = m2 - 2.0 * (d2x * q1->x + d2y * q1->y);
+                const double ox = q1->x + (b1 * d2y - b2 * d1y) / det;
+                const double oy = q1->y + (b2 * d1x - b1 * d2x) / det;
+                g->icx = ox;
+                g->icy = oy;
+                g->radius = sqrt((ox - q1->x) * (ox - q1->x)
+                    + (oy - q1->y) * (oy - q1->y));
+            };
+            cc->inputs = { p1, p2, p3 };
+            cc->cmdName = "Circle";
+            cc->cmdArgs = a;
+            cc->update();
+            made = std::move(cc);
             return true;
         }
         auto c3 = std::make_unique<GeoCircle3>();
@@ -11195,6 +11235,7 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
             std::vector<std::pair<std::string, GeoNumeric *>> extra;
             for (const Expr *half : { &ex, &ey }) {
                 for (const std::string &rn : half->refs()) {
+                    if (rn == a[1]) continue;   // 1.5.6 循环变量是解析期参数非对象
                     bool seen = false;
                     for (const auto &pr : extra) {
                         if (pr.first == rn) { seen = true; break; }
@@ -11292,6 +11333,7 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         // 表达式其余引用（循环变量以外）须为数值对象，进 deps 依随重算
         std::vector<std::pair<std::string, GeoNumeric *>> extra;
         for (const std::string &rn : seq.refs()) {
+            if (rn == a[1]) continue;   // 1.5.6 循环变量是解析期参数非对象
             GeoNumeric *dn = dynamic_cast<GeoNumeric *>(lookup(rn));
             if (!dn) {
                 lastError = "序列表达式含未知对象 " + rn;

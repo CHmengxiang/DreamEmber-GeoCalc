@@ -2,9 +2,9 @@
   "app": {
     "bundleName": "chmx.geoCalc.dreamEmber",
     "vendor": "chmx",
-    "versionCode": 1000135,
-    "versionName": "1.5.5",
-    "buildVersion": "142",
+    "versionCode": 1000136,
+    "versionName": "1.5.6",
+    "buildVersion": "143",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
   }
