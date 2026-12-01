@@ -10728,6 +10728,9 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         out->cmdName = "Solve";
         out->cmdArgs = { a[0] };
         if (a.size() == 2) out->cmdArgs.push_back(a[1]);
+        // 1.5.7 符号解：值列 {x=−2, x=2}（变量名取用户原输入；命令重放
+        // 自动重建 solveVar）
+        out->solveVar = varName;
         for (const auto &d : sdeps) out->inputs.push_back(d.second);
         for (const auto &d : sfns) out->inputs.push_back(d.second);
         made = std::move(out);
@@ -18504,6 +18507,8 @@ static void CopyGeoState(GeoElement *dst, GeoElement *src)
                 if (!matched) d->subs.push_back(sp);
             }
             d->subPos = s->subPos;
+            // 1.5.7 Solve 符号解变量随重定义搬迁
+            d->solveVar = s->solveVar;
             break;
         }
         case GeoType::Text: {

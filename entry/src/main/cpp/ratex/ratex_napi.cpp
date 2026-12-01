@@ -914,6 +914,43 @@ std::string LinearToLatexCaret(const std::string &s, bool &identity,
                 continue;
             }
         }
+        // 1.5.7 ①\left(\right) 自适应放大：分组括号内容递归转换后含高元素
+        // （分式/根号/矩阵/上划线等）时改发 \left(...\right)，RaTeX 按内容
+        // 高度放大括号（67 包宿主探测已验支持）；无高元素维持字面括号，
+        // 嵌套括号递归各自判定。须置于函数名分支之后——sin( 等调用形态
+        // 先被函数名分支消费（含 \sin 命令本体），否则 sin(\frac{a}{b})
+        // 会丢函数名只剩括号组
+        if (s[i] == '(' && depth < 32) {
+            const size_t m = MatchParen(s, i, to);
+            if (m != std::string::npos) {
+                const size_t cs = i + 1;
+                std::string inner = LinearToLatexCaret(s, identity, cs, m,
+                    markerAt, caretDone, kCaretMarker, depth + 1);
+                static const char *kTall[] = {
+                    "\\frac{", "\\sqrt[", "\\sqrt{", "\\begin{pmatrix}",
+                    "\\overline{", "\\lim_"
+                };
+                bool tall = false;
+                for (const char *tk : kTall) {
+                    if (inner.find(tk) != std::string::npos) {
+                        tall = true;
+                        break;
+                    }
+                }
+                if (tall) {
+                    out += "\\left(";
+                    out += inner;
+                    out += "\\right)";
+                } else {
+                    out += "(";
+                    out += inner;
+                    out += ")";
+                }
+                identity = false;
+                i = m + 1;
+                continue;
+            }
+        }
         // ^ / _ 脚本：^2 → ^{2}；^(n+1) → ^{n+1}
         if (s[i] == '^' || s[i] == '_') {
             const char op = s[i];

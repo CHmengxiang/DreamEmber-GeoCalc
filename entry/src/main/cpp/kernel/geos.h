@@ -456,6 +456,11 @@ public:
     std::vector<size_t> subPos;
     bool isNested() const { return !subs.empty(); }
 
+    // 1.5.7 Solve 符号解：solveVar 非空 = Solve 命令产物，值列按
+    // {x=−2, x=2} 符号解形态渲染（GGB 官方口径；保存重放走命令重放
+    // 自动重建，cmdArgs 存原命令）
+    std::string solveVar;
+
     // 嵌套/矩阵/依随列表的深拷贝（CopyState 重定义保位用；calc 闭包可拷，
     // 捕获的外部依赖指针由 inputs 注册保证不悬垂；ownSubs 递归深拷，
     // subs 指针按 ownSubs 位次重建——字面子指向拷贝后的新对象）
@@ -487,6 +492,7 @@ public:
             if (!matched) subs.push_back(sp);   // 外部标签子（inputs 保护）
         }
         subPos = s.subPos;
+        solveVar = s.solveVar;   // 1.5.7 Solve 符号解变量随深拷
     }
 
     void update() override { if (calc) calc(this); }

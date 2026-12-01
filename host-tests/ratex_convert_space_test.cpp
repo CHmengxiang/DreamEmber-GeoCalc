@@ -222,5 +222,20 @@ int main()
         "\\begin{pmatrix}1 & 2\\\\ " + M + "3 & 4\\end{pmatrix}"); // 第二行探针
     expectCaret("Cases(", "; )", "\\begin{cases}" + M + G
         + "\\\\ " + G + "\\end{cases}");                         // cases 段探针
+    // ---- 1.5.7 ①\left(\right) 自适应放大 ----
+    expect("(a+b)", "(a+b)");                                    // 无高元素字面
+    expect("2(3)", "2(3)");                                      // 并列乘法字面
+    expect("(a/b)", "\\left(\\frac{a}{b}\\right)");              // 分式放大
+    expect("(a+b)/c", "\\frac{(a+b)}{c}");                       // 分子组不高（/ 分式分支处理）
+    expect("(sqrt(2))", "\\left(\\sqrt{2}\\right)");             // 根号放大
+    expect("(sin(x))", "(\\sin(x))");                            // 函数调用不高（无高元素）
+    expect("sin(a/b)", "\\sin\\left(\\frac{a}{b}\\right)");     // 函数名后括号组高
+    expect("((a/b))", "\\left(\\left(\\frac{a}{b}\\right)\\right)"); // 嵌套递归
+    expect("f(Matrix(1,2;3,4))", "f\\left(\\begin{pmatrix}1 & 2\\\\ 3 & 4\\end{pmatrix}\\right)"); // 矩阵放大
+    expect("(0.(3))", "\\left(0.\\overline{3}\\right)");          // 上划线放大
+    expect("(lim(x,0,x))", "\\left(\\lim_{x \\to 0} x\\right)");  // lim 放大
+    expect("(x+y)^2", "(x+y)^{2}");                              // 无高元素组后脚本
+    expect("(unclosed(a+b)", "(unclosed(a+b)");                  // 不配对原样
+    expectCaret("(a/b|)", "\\left(\\frac{a}{b" + M + "}\\right)"); // 探针在分式内
     return g_fail;
 }

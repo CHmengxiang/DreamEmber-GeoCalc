@@ -555,6 +555,17 @@ std::string GeoList::valueText() const
         return s + "}";
     }
     if (values.empty()) return "{}";
+    // 1.5.7 Solve 符号解：{x=−2, x=2}（GGB 官方口径；solveVar 由 Solve
+    // 命令写入，重定义/深拷随迁）
+    if (!solveVar.empty()) {
+        std::string s = "{";
+        for (size_t i = 0; i < values.size() && i < 10; ++i) {
+            if (i > 0) s += ", ";
+            s += solveVar + "=" + FormatNum(values[i]);
+        }
+        if (values.size() > 10) s += ", …";
+        return s + "}";
+    }
     // 1.5.5 嵌套列表：按元素序渲染——values 是「自身数值元素 + 子列表扁平
     // 值」按 subPos 位次的拼接，游标 walk 逐段还原元素序；子列表递归本函数
     //（矩阵子呈 {{…},{…}} 行串），数值子呈 {a, b}
