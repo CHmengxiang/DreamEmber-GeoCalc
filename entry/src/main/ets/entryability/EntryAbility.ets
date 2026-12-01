@@ -156,7 +156,9 @@ export default class EntryAbility extends UIAbility {
       }
       AppStorage.setOrCreate('ui.navPadVp', navVp);
       mainWin.setWindowLayoutFullScreen(true).then(() => {
-        AppStorage.setOrCreate('ui.statusTopVp', statusVp);
+        // 1.5.6 华为审核：折叠设备状态栏高度可能 <28vp（审核硬指标），取
+        // max(查询值, 28) 兜底——现代设备状态栏均 ≥28vp，不会误伤
+        AppStorage.setOrCreate('ui.statusTopVp', Math.max(statusVp, 28));
         AppStorage.setOrCreate('ui.navBottomVp', 0);
         this.applySystemBarTheme();
       }).catch((_e: BusinessError) => {

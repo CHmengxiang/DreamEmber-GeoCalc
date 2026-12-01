@@ -1943,9 +1943,8 @@ export struct CanvasView {
     .width('100%')
     .padding({
       left: 14, right: 14, top: 12,
-      // 1.5.4：底部内边距延到导航条区——卡片铺满后钉屏幕底，手势条悬在
-      // 内边距带里，不压键盘按键
-      bottom: 12 + this.navPadVp
+      // 1.5.6 华为审核：导航条避让下限 28vp（折叠设备实测可能 <28）
+      bottom: 12 + Math.max(this.navPadVp, 28)
     })
     .backgroundColor(Theme.drawer(this.dark))
     .borderRadius({ topLeft: 14, topRight: 14 })
@@ -4841,7 +4840,8 @@ export struct CanvasView {
     }
     .width(56)
     .height('100%')
-    .padding({ top: 8 })
+    // 1.5.6 华为审核：折叠态宽屏视图栏顶部避让状态栏（铺展后顶入状态栏区）
+    .padding({ top: 8 + this.statusTopVp })
     .alignItems(HorizontalAlign.Center)
     .backgroundColor(Theme.panel(this.dark))
     .border({ width: this.dark ? 0.5 : 1, color: Theme.border(this.dark) })
@@ -4876,6 +4876,8 @@ export struct CanvasView {
                 }
                 .width('100%')
                 .height('100%')
+                // 1.5.6 华为审核：折叠态停靠面板头部避让状态栏
+                .padding({ top: this.statusTopVp })
                 .borderRadius({ topRight: 12, bottomRight: 12 })
                 .backgroundColor(Theme.drawer(this.dark))
                 .transition(TransitionEffect.asymmetric(
@@ -5036,7 +5038,8 @@ export struct CanvasView {
           }
           .width('100%')
           .backgroundColor(Theme.panel(this.dark))
-          .padding({ bottom: this.navPadVp })
+          // 1.5.6 华为审核：导航条避让下限 28vp
+          .padding({ bottom: Math.max(this.navPadVp, 28) })
           .opacity(this.toolAskKind === '' ? 1 : 0)
         }
         .width('100%')

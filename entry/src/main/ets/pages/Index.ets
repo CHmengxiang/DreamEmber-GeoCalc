@@ -429,7 +429,7 @@ struct Index {
         .margin({ top: 20, bottom: 8 })
       }
       .width(this.isWide ? '60%' : '100%')
-      .padding({ left: 20, right: 20, bottom: 28 + this.navPadVp })
+      .padding({ left: 20, right: 20, bottom: 28 + Math.max(this.navPadVp, 28) })
       .borderRadius({ topLeft: 16, topRight: 16 })
       .backgroundColor(this.cSurface())
       .alignItems(HorizontalAlign.Start)
@@ -588,7 +588,7 @@ struct Index {
             .fontSize(10)
             .fontColor(this.dark ? '#5F646B' : '#AAAAAA')
             .width('100%')
-            .padding({ left: 20, top: 16, bottom: 20 + this.navPadVp })
+            .padding({ left: 20, top: 16, bottom: 20 + Math.max(this.navPadVp, 28) })
             }
           }
           .scrollBar(BarState.Auto)
@@ -713,7 +713,7 @@ struct Index {
             this.inputMethodRow()
           }
           .width(this.isWide ? '60%' : '100%')
-          .padding({ left: 16, right: 16, top: 14, bottom: 24 + this.navPadVp })
+          .padding({ left: 16, right: 16, top: 14, bottom: 24 + Math.max(this.navPadVp, 28) })
           .borderRadius({ topLeft: 16, topRight: 16 })
           .backgroundColor(this.cSurface())
         }
