@@ -2889,19 +2889,29 @@ bool Kernel::inputImpl(const std::string &srcRaw)
                     }
                 }
                 Expr t;
+                bool cxTrigger = false;
+                bool tParsed = false;
                 if (!made && !cxForm && !fnForm
                     && t.parse(norm, err, std::string(), true)
                     && !t.containsX()
-                    && !t.containsY() && !surfaceForm && name != "z") {
+                    && !t.containsY() && !surfaceForm) {
+                    tParsed = true;
+                    // 158包 z 标签复通道：z=2+3i 进复通道建复数点；z=5 等
+                    // 非复数式不进本块（下方二次门控），回落曲面入口
+                    //（常数式落平面，86包口径）
                     // 148包 复数通道触发判定：rhs 含 i 字面量或复数点引用
                     // → 走复域建 isComplex 点（下方分支）。标签优先于单位：
                     // 名为 i 的对象按标签解析
-                    bool cxTrigger = false;
                     for (const std::string &rn : t.refs()) {
                         if (rn == "i") { cxTrigger = true; break; }
                         GeoPoint *gp = dynamic_cast<GeoPoint *>(lookup(rn));
                         if (gp != nullptr && gp->isComplex) { cxTrigger = true; break; }
                     }
+                }
+                if (!made && !cxForm && !fnForm && tParsed
+                    && !t.containsX()
+                    && !t.containsY() && !surfaceForm
+                    && (name != "z" || cxTrigger)) {
                     std::vector<std::pair<std::string, GeoElement *>> cdeps;
                     const std::vector<std::string> &refs = t.refs();
                     std::vector<std::pair<std::string, GeoNumeric *>> deps;
