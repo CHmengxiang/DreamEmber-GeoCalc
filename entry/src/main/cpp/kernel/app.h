@@ -7,6 +7,7 @@
 #include <vector>
 #include <map>
 #include <cstdint>
+#include <random>
 #include "kernel/geos.h"   // 150包 EncodeGif89a 用 uint8_t
 #include "kernel/view.h"
 
@@ -77,6 +78,9 @@ public:
     Kernel() { geos_.reserve(64); }
 
     EuclidianView view;
+    // 159包 Random 族：内核级 RNG（固定种子 → 序列确定可复现；上游
+    // RandomNumberGenerator 同构，GGB 以 RandSeed 种子的随机序列口径）
+    std::mt19937 rng_{ 987654321u };
     // 1.0.8.1 三维视图坐标系统（3D 一期；状态独立于 2D view，持久化不含）
     EuclidianView3D view3d;
     std::string lastError;

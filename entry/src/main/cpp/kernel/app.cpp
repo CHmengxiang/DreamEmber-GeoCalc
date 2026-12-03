@@ -11975,6 +11975,439 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         return true;
     }
 
+    // ---------- 159包 GGB 对齐第二批：Dimension / MatrixRank / KeepIf / Random 族 ----------
+    // Dimension(obj)：矩阵→{行数,列数}；列表→元素个数；点/向量→2
+    //（上游 AlgoDimension 同口径；矩阵须先于列表分支——listArg 拒矩阵）
+    if (cmdLower == "dimension" && a.size() == 1) {
+        bool litM = false;
+        GeoList *M = matrixArg(a[0], litM);
+        if (M && M->isMatrix && M->mrows > 0 && M->mcols > 0) {
+            auto out = std::make_unique<GeoList>();
+            out->isMatrix = false;
+            out->mrows = out->mcols = 0;
+            out->values = { (double)M->mrows, (double)M->mcols };
+            out->cmdName = "Dimension";
+            out->cmdArgs = a;
+            made = std::move(out);
+            return true;
+        }
+        bool lit = false;
+        GeoList *L = listArg(a[0], lit, true);   // 点列表同收（上游 size 不分型）
+        if (L) {
+            auto n = std::make_unique<GeoNumeric>();
+            n->isFree = false;
+            GeoList *src = L;
+            n->cmdName = "Dimension";
+            n->cmdArgs = { a[0] };
+            n->cmd = "Dimension(" + a[0] + ")";
+            if (lit) {
+                n->value = (double)(src->isPointList() ? src->points.size()
+                                                      : src->values.size());
+            } else {
+                n->calc = [src]() {
+                    return (double)(src->isPointList() ? src->points.size()
+                                                       : src->values.size());
+                };
+                n->update();
+                n->inputs = { L };
+            }
+            made = std::move(n);
+            return true;
+        }
+        GeoElement *geo = lookup(a[0]);
+        if (dynamic_cast<GeoPoint *>(geo) || dynamic_cast<GeoVector *>(geo)) {
+            auto n = std::make_unique<GeoNumeric>();
+            n->isFree = false;
+            n->value = 2;
+            n->cmdName = "Dimension";
+            n->cmdArgs = { a[0] };
+            n->cmd = "Dimension(" + a[0] + ")";
+            made = std::move(n);
+            return true;
+        }
+        lastError = "Dimension 需要（列表）或（点/向量）";
+        made = nullptr;
+        return true;
+    }
+
+    // MatrixRank(M) → 数值（矩阵行阶梯化后非零行数，上游 AlgoMatrixRank
+    // 同口径；依随矩阵重算）
+    if (cmdLower == "matrixrank" && a.size() == 1) {
+        bool litM = false;
+        GeoList *M = matrixArg(a[0], litM);
+        if (!M || !M->isMatrix) {
+            lastError = "MatrixRank 需要（矩阵）";
+            made = nullptr;
+            return true;
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        GeoList *src = M;
+        auto doRank = [src]() -> double {
+            const int rows = src->mrows, cols = src->mcols;
+            std::vector<std::vector<double>> A(rows,
+                std::vector<double>(cols));
+            for (int r = 0; r < rows; ++r)
+                for (int c = 0; c < cols; ++c)
+                    A[r][c] = src->values[(size_t)r * cols + c];
+            int rank = 0;
+            for (int col = 0; col < cols && rank < rows; ++col) {
+                int piv = -1;
+                for (int r = rank; r < rows; ++r) {
+                    if (fabs(A[r][col]) > 1e-12) { piv = r; break; }
+                }
+                if (piv < 0) continue;
+                if (piv != rank) std::swap(A[piv], A[rank]);
+                const double pv = A[rank][col];
+                for (int c2 = col; c2 < cols; ++c2) A[rank][c2] /= pv;
+                for (int r = rank + 1; r < rows; ++r) {
+                    const double f = A[r][col];
+                    if (f == 0.0) continue;
+                    for (int c2 = col; c2 < cols; ++c2) A[r][c2] -= f * A[rank][c2];
+                }
+                ++rank;
+            }
+            return (double)rank;
+        };
+        n->cmdName = "MatrixRank";
+        n->cmdArgs = { a[0] };
+        n->cmd = "MatrixRank(" + a[0] + ")";
+        if (litM) {
+            n->value = doRank();
+        } else {
+            n->calc = doRank;
+            n->update();
+            n->inputs = { M };
+        }
+        made = std::move(n);
+        return true;
+    }
+
+    // KeepIf(pred, list)：按谓词过滤列表（上游 AlgoKeepIf：谓词为布尔
+    // 函数，逐元素求值真者留；数值列表口径，点列表给专用文案）
+    if (cmdLower == "keepif" && a.size() == 2) {
+        bool lit = false;
+        GeoList *L = listArg(a[1], lit);
+        if (!L) { made = nullptr; return true; }
+        if (L->isPointList()) {
+            lastError = "KeepIf 暂只支持数值列表";
+            made = nullptr;
+            return true;
+        }
+        // 159包：谓词先走 refs 模式解析——滑条引用形 KeepIf(sl>2, list)
+        // 的 sl 收进 refs 才能挂级联闭包（resolveFunctionArg 的非 refs
+        // 解析吞掉未知标识符，refs 空 → 列表静态不随动，同 Roots/Iteration
+        // 回退口径）；纯 x 谓词（x>2）refs 空回落 resolveFunctionArg
+        std::string berr;
+        Expr bx;
+        GeoFunction *pred = nullptr;
+        bool refsOk = bx.parse(a[0], berr, std::string(), true)
+            && bx.containsX();
+        if (refsOk) {
+            for (const std::string &rn : bx.refs()) {
+                GeoElement *ge = lookup(rn);
+                if (dynamic_cast<GeoNumeric *>(ge) == nullptr) {
+                    refsOk = false;
+                    break;
+                }
+            }
+        }
+        if (refsOk && !bx.refs().empty()) {
+            auto anon = std::make_unique<GeoFunction>();
+            anon->src = a[0];
+            anon->body = std::move(bx);
+            pred = anon.release();
+            lastError.clear();
+        } else {
+            pred = resolveFunctionArg(a[0]);
+            if (!pred) { made = nullptr; return true; }
+        }
+        std::vector<std::pair<std::string, GeoNumeric *>> pdeps;
+        for (const std::string &rn : pred->body.refs()) {
+            GeoElement *ge = lookup(rn);
+            GeoNumeric *dn = dynamic_cast<GeoNumeric *>(ge);
+            if (!dn) {
+                lastError = "谓词引用须为数值对象: " + rn;
+                made = nullptr;
+                return true;
+            }
+            pdeps.emplace_back(rn, dn);
+        }
+        auto out = std::make_unique<GeoList>();
+        // 字面列表快照进闭包（litLists 临时对象随输入销毁，不得捕获）——
+        // 谓词含引用（滑条）时即便列表是字面量也须挂级联（上游输出依随
+        // 谓词重算）
+        std::vector<double> snap = L->values;
+        GeoList *src = lit ? nullptr : L;
+        std::function<void(GeoList *)> keepCalc =
+            [pred, pdeps, src, snap](GeoList *g) {
+                g->values.clear();
+                g->points.clear();
+                g->pointRefs.clear();
+                g->isMatrix = false;
+                g->mrows = g->mcols = 0;
+                const std::vector<double> &vals = src ? src->values : snap;
+                for (double v : vals) {
+                    GeoFunction tmpP;
+                    tmpP.body = pred->body;
+                    tmpP.refDeps = pdeps;
+                    const double b = tmpP.evalAt(v);
+                    if (b != 0.0 && std::isfinite(b)) {
+                        g->values.push_back(v);
+                    }
+                }
+            };
+        out->cmdName = "KeepIf";
+        out->cmdArgs = a;
+        keepCalc(out.get());
+        if (!pdeps.empty()) {
+            out->calc = keepCalc;
+            if (!lit) out->inputs = { L };
+            for (const auto &d : pdeps) out->inputs.push_back(d.second);
+            out->update();
+        }
+        made = std::move(out);
+        return true;
+    }
+
+    // Random 族（上游 CmdRandom/CmdRandomUniform/CmdRandomNormal 同口径）：
+    //   Random()                    → [0,1) 连续（getRandomNumber）
+    //   Random(a,b)                 → 区间整数（getRandomIntegerBetween：
+    //                                 ceil(min)..floor(max) 含端点）
+    //   Random(a,b,true)           → 固定整数（a/b 变化才重摇，
+    //                                 AlgoRandomFixed aLast/bLast 缓存口径）
+    //   Random(a,b,n)               → n 个整数的列表（AlgoRandomList）
+    //   RandomUniform(a,b)          → [a,b] 连续均匀（AlgoRandomUniform）
+    //   RandomUniform(a,b,n)        → n 个连续数的列表（AlgoRandomUniformList）
+    //   RandomBetween(a,b)          → 区间整数（同 Random(a,b)）
+    //   RandomNormal(mu,sigma)      → 正态连续
+    // 内核级 mt19937 固定种子（app.h）——同会话序列确定可复现
+    if ((cmdLower == "random" || cmdLower == "randomuniform"
+         || cmdLower == "randombetween")
+        && (a.size() == 0 || a.size() == 2 || a.size() == 3)) {
+        // 上游整数口径（getRandomIntegerBetween）：ceil(min)..floor(max)
+        auto randIntBetween =
+            [rng = &rng_](double loIn, double hiIn) -> double {
+            const double lo = loIn < hiIn ? loIn : hiIn;
+            const double hi = loIn < hiIn ? hiIn : loIn;
+            const long long mn = (long long)std::ceil(lo - 1e-9);
+            const long long mx = (long long)std::floor(hi + 1e-9);
+            if (mx < mn) return NAN;   // 区间无整数（上游同口径 NaN）
+            std::uniform_int_distribution<long long> uid(mn, mx);
+            return (double)uid(*rng);
+        };
+        const bool continuous = (cmdLower == "randomuniform");
+        NumRefExpr bA, bB;
+        std::vector<GeoNumeric *> ndeps;
+        if (a.size() >= 2) {
+            if (!numRefArg(a[0], bA, ndeps) || !numRefArg(a[1], bB, ndeps)) {
+                lastError = "Random 需要（数值, 数值[, 参数]）";
+                made = nullptr;
+                return true;
+            }
+        }
+        bool fixed = false;
+        if (a.size() == 3) {
+            // 上游口径：第三参先按 BooleanValue 判定（true=固定），
+            // 否则按 GeoNumberValue 走样本数列表——字面 true 求值为 1，
+            // 若先按整数判会把 Random(a,b,true) 误当 n=1 列表
+            std::string t3 = Trim(a[2]);
+            std::string t3Low;
+            for (char ch : t3) t3Low += (char)tolower((unsigned char)ch);
+            if (t3Low == "true" || t3Low == "false") {
+                fixed = (t3Low == "true");
+            } else {
+                Expr fe;
+                std::string err;
+                if (!fe.parse(a[2], err)) {
+                    lastError = "Random 第三参须为布尔（fixed）或整数（样本数）";
+                    made = nullptr;
+                    return true;
+                }
+                const double fv = fe.eval(0.0);
+                if (std::isfinite(fv) && fv == llround(fv) && fv > 0
+                    && fv < 1e9) {
+                    // 样本数形：Random(a,b,n) → 列表（整数口径 Random/
+                    // RandomBetween，连续口径 RandomUniform——上游两算法类
+                    // 分离）。闭包按值捕获 NumRefExpr 结构体，挂 calc 后不悬垂
+                    const size_t cnt = (size_t)llround(fv);
+                    auto out = std::make_unique<GeoList>();
+                    auto bake = [bA, bB, cnt, hasAB = a.size() >= 2, continuous,
+                                 randIntBetween, rng = &rng_](GeoList *g) {
+                        g->values.clear();
+                        g->isMatrix = false;
+                        g->mrows = g->mcols = 0;
+                        const double lo = hasAB ? bA.evalNow() : 0.0;
+                        const double hi = hasAB ? bB.evalNow() : 1.0;
+                        if (!std::isfinite(lo) || !std::isfinite(hi)) return;
+                        if (continuous) {
+                            std::uniform_real_distribution<double> uni(
+                                lo, hi == lo ? lo + 1.0 : hi);
+                            for (size_t i = 0; i < cnt; ++i) {
+                                g->values.push_back(uni(*rng));
+                            }
+                        } else {
+                            for (size_t i = 0; i < cnt; ++i) {
+                                g->values.push_back(randIntBetween(lo, hi));
+                            }
+                        }
+                    };
+                    out->cmdName = cmdLower == "randombetween" ? "RandomBetween"
+                                 : cmdLower == "randomuniform" ? "RandomUniform"
+                                 : "Random";
+                    out->cmdArgs = a;
+                    bake(out.get());
+                    if (!ndeps.empty()) {
+                        out->calc = bake;
+                        out->inputs.clear();
+                        for (GeoNumeric *d : ndeps) out->inputs.push_back(d);
+                        out->update();
+                    }
+                    made = std::move(out);
+                    return true;
+                }
+                lastError = "Random 第三参须为布尔（fixed）或整数（样本数）";
+                made = nullptr;
+                return true;
+            }
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        const char *ggbName = cmdLower == "randombetween" ? "RandomBetween"
+                           : cmdLower == "randomuniform" ? "RandomUniform"
+                           : "Random";
+        n->cmdName = ggbName;
+        n->cmdArgs = a;
+        n->cmd = std::string(ggbName) + "(" + args + ")";
+        if (a.size() < 2) {
+            // 无参：连续 [0,1)
+            std::uniform_real_distribution<double> uni(0.0, 1.0);
+            n->value = uni(rng_);
+        } else {
+            GeoNumeric *srcA = nullptr, *srcB = nullptr;
+            for (const auto &pr : bA.refs) {
+                if (srcA == nullptr) srcA = pr.second;
+            }
+            for (const auto &pr : bB.refs) {
+                if (srcB == nullptr) srcB = pr.second;
+            }
+            if (continuous) {
+                if (fixed) {
+                    // 固定连续：首值定死（a/b 再变不重摇——上游
+                    // AlgoRandomFixed 同口径）
+                    std::uniform_real_distribution<double> uni(
+                        bA.evalNow(),
+                        bB.evalNow() == bA.evalNow() ? bA.evalNow() + 1.0
+                                                    : bB.evalNow());
+                    n->value = uni(rng_);
+                } else if (srcA || srcB) {
+                    n->calc = [rng = &rng_, bA, bB]() -> double {
+                        const double lo = bA.evalNow();
+                        const double hi = bB.evalNow();
+                        if (!std::isfinite(lo) || !std::isfinite(hi))
+                            return NAN;
+                        std::uniform_real_distribution<double> uni(
+                            lo, hi == lo ? lo + 1.0 : hi);
+                        return uni(*rng);
+                    };
+                    n->update();
+                    if (srcA) n->inputs.push_back(srcA);
+                    if (srcB) n->inputs.push_back(srcB);
+                } else {
+                    std::uniform_real_distribution<double> uni(
+                        bA.evalNow(),
+                        bB.evalNow() == bA.evalNow() ? bA.evalNow() + 1.0
+                                                    : bB.evalNow());
+                    n->value = uni(rng_);
+                }
+            } else if (fixed) {
+                // 固定整数：a/b 变化才重摇（aLast/bLast 缓存同上游）
+                struct RandFixedState {
+                    double lastA = NAN, lastB = NAN, cached = NAN;
+                };
+                auto st = std::make_shared<RandFixedState>();
+                st->lastA = bA.evalNow();
+                st->lastB = bB.evalNow();
+                st->cached = randIntBetween(st->lastA, st->lastB);
+                n->value = st->cached;
+                if (srcA || srcB) {
+                    n->calc = [rng = &rng_, bA, bB, randIntBetween, st]()
+                                  -> double {
+                        const double la = bA.evalNow();
+                        const double lb = bB.evalNow();
+                        if (la != st->lastA || lb != st->lastB) {
+                            st->lastA = la;
+                            st->lastB = lb;
+                            st->cached = randIntBetween(la, lb);
+                        }
+                        return st->cached;
+                    };
+                    n->update();
+                    if (srcA) n->inputs.push_back(srcA);
+                    if (srcB) n->inputs.push_back(srcB);
+                }
+            } else if (srcA || srcB) {
+                n->calc = [rng = &rng_, bA, bB, randIntBetween]() -> double {
+                    return randIntBetween(bA.evalNow(), bB.evalNow());
+                };
+                n->update();
+                if (srcA) n->inputs.push_back(srcA);
+                if (srcB) n->inputs.push_back(srcB);
+            } else {
+                n->value = randIntBetween(bA.evalNow(), bB.evalNow());
+            }
+        }
+        made = std::move(n);
+        return true;
+    }
+
+    // RandomNormal(mu, sigma) → 正态分布数值（上游 CmdRandomNormal 同口径）
+    if (cmdLower == "randomnormal" && a.size() == 2) {
+        NumRefExpr bMu, bSig;
+        std::vector<GeoNumeric *> ndeps;
+        if (!numRefArg(a[0], bMu, ndeps) || !numRefArg(a[1], bSig, ndeps)) {
+            lastError = "RandomNormal 需要（均值, 标准差）";
+            made = nullptr;
+            return true;
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        n->cmdName = "RandomNormal";
+        n->cmdArgs = a;
+        n->cmd = "RandomNormal(" + a[0] + ", " + a[1] + ")";
+        GeoNumeric *srcMu = nullptr, *srcSig = nullptr;
+        for (const auto &pr : bMu.refs) {
+            if (srcMu == nullptr) srcMu = pr.second;
+        }
+        for (const auto &pr : bSig.refs) {
+            if (srcSig == nullptr) srcSig = pr.second;
+        }
+        if (srcMu || srcSig) {
+            n->calc = [rng = &rng_, bMu, bSig]() -> double {
+                const double mu = bMu.evalNow();
+                const double sig = bSig.evalNow();
+                if (!std::isfinite(mu) || !std::isfinite(sig)
+                    || sig <= 0.0) return NAN;
+                std::normal_distribution<double> nd(mu, sig);
+                return nd(*rng);
+            };
+            n->update();
+            if (srcMu) n->inputs.push_back(srcMu);
+            if (srcSig) n->inputs.push_back(srcSig);
+        } else {
+            const double mu = bMu.evalNow();
+            const double sig = bSig.evalNow();
+            if (!std::isfinite(mu) || !std::isfinite(sig) || sig <= 0.0) {
+                n->value = NAN;
+            } else {
+                std::normal_distribution<double> nd(mu, sig);
+                n->value = nd(rng_);
+            }
+        }
+        made = std::move(n);
+        return true;
+    }
+
     // ---------- 158包 GGB对齐：Sector / Arc / Semicircle ----------
     // Sector(c, p1, p2[, filled])：圆心 c + 两半径端点 p1/p2 的扇形
     //（默认填充）；Arc(c, p1, p2) 同形不填充；Semicircle(A, B) 直径半圆

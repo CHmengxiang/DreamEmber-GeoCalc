@@ -344,7 +344,10 @@ bool IsCommandCallName(const std::string &n)
         "sphericaldistance", "surfacearea", "volume",
         // 158包 GGB 对齐第一批（防劫持 + 嵌套实参实化）
         "append", "difference", "roots", "iteration",
-        "sector", "arc", "semicircle"
+        "sector", "arc", "semicircle",
+        // 159包 GGB 对齐第二批（防劫持 + 嵌套实参实化）
+        "dimension", "matrixrank", "keepif",
+        "random", "randombetween", "randomuniform", "randomnormal"
     };
     std::string low;
     low.reserve(n.size());
