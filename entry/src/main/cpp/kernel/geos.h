@@ -13,7 +13,7 @@ namespace dreamember {
 
 enum class GeoType { Point, Segment, Line, Ray, Vector, Circle, Conic2, Polygon, Function, Numeric, Angle, List, Text,
                      Surface, Sphere, Cylinder, Line3, Plane, Circle3, Conic3, Cone, Solid, Curve3, Locus, Image,
-                     Sector };
+                     Sector, Spline, BezierCurve };
 
 struct GeoColor {
     int r = 0, g = 0, b = 0;
@@ -135,6 +135,27 @@ public:
     void update() override { if (locusCalc) locusCalc(this); }
     std::string valueText() const override;
     std::string definitionText() const override;
+};
+
+// 159包 GGB 对齐第三批：样条/贝塞尔曲线（Spline(点列表[, degree])、
+// BezierCurve(P1,P2,P3,P4)）。几何 = 控制点序列（世界坐标随动），采样
+// 折线存 pts（渲染/拾取同 GeoLocus 口径）；采样闭包按现值重算。
+// XML 经 command 重放（cmdName/cmdArgs）自动重建，element 行类型
+// "spline"/"beziercurve"
+class GeoSpline : public GeoElement {
+public:
+    explicit GeoSpline(bool bezierKind = false)
+        : GeoElement(bezierKind ? GeoType::BezierCurve : GeoType::Spline)
+    {
+        color = {0x1F, 0x6F, 0xB5};
+    }
+    bool bezier = false;      // BezierCurve 四控制点模式（Spline 自然样条）
+    std::vector<GeoPoint *> cps;   // 控制点（按序）
+    std::vector<double> pts;   // 平铺采样 [x,y,...]
+    std::function<void(GeoSpline *)> splineCalc;
+    void update() override { if (splineCalc) splineCalc(this); }
+    std::string valueText() const override { return cmdDefText(); }
+    std::string definitionText() const override { return cmdDefText(); }
 };
 
 // 158包 GGB 对齐：扇形/弧/半圆（Sector(圆心, 点1, 点2[, filled])、

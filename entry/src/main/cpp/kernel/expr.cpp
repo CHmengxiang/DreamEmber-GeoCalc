@@ -347,7 +347,9 @@ bool IsCommandCallName(const std::string &n)
         "sector", "arc", "semicircle",
         // 159包 GGB 对齐第二批（防劫持 + 嵌套实参实化）
         "dimension", "matrixrank", "keepif",
-        "random", "randombetween", "randomuniform", "randomnormal"
+        "random", "randombetween", "randomuniform", "randomnormal",
+        // 160包 GGB 对齐第三批（防劫持 + 嵌套实参实化）
+        "spline", "beziercurve"
     };
     std::string low;
     low.reserve(n.size());

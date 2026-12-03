@@ -4908,6 +4908,8 @@ std::string MacroTypeName(GeoType t)
     case GeoType::Conic2: return "conic";
     case GeoType::Locus: return "locus";
     case GeoType::Sector: return "sector";
+    case GeoType::Spline: return "spline";
+    case GeoType::BezierCurve: return "beziercurve";
     default: return "other";
     }
 }
@@ -12466,6 +12468,168 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         return true;
     }
 
+    // ---------- 159包 GGB 对齐第三批：Spline / BezierCurve ----------
+    // Spline(点列表[, degree])：自然三次样条过各点（chord-length 参数化；
+    // degree≥3 且 ≤点数，上游 CmdSpline 同口径）。点列表标签形或 {(a,b),…}
+    // 字面量；字面量坐标快照进闭包（litLists 临时对象不捕获）。
+    // BezierCurve(P1,P2,P3,P4)：三次贝塞尔四控制点（上游 CmdBezierCurve）
+    if (cmdLower == "spline" && (a.size() == 1 || a.size() == 2)) {
+        bool lit = false;
+        GeoList *L = listArg(a[0], lit, true);
+        if (!L) { made = nullptr; return true; }
+        const size_t n = L->isPointList() ? L->points.size() : 0;
+        if (n < 2) {
+            lastError = "Spline 需要至少两点列表";
+            made = nullptr;
+            return true;
+        }
+        if (a.size() == 2) {
+            // 上游口径：degree 须 3..点数（本地实现恒自然三次样条，
+            // 阶数仅校验合法性）
+            double dv = 0;
+            if (!numArg(a[1], dv) || dv != llround(dv) || dv < 3
+                || (int)dv > (int)n) {
+                lastError = "Spline 阶数须为 3..点数的整数";
+                made = nullptr;
+                return true;
+            }
+        }
+        auto sp = std::make_unique<GeoSpline>();
+        sp->bezier = false;
+        sp->cmdName = "Spline";
+        sp->cmdArgs = a;
+        // 字面点列表：坐标快照（litLists 临时对象随输入销毁，不得捕获）
+        std::vector<std::pair<double, double>> litPts;
+        if (lit) {
+            for (const auto &p : L->points) litPts.emplace_back(p.first, p.second);
+        }
+        // 自然三次样条：chord-length 参数化，x/y 各自解三弯矩方程
+        //（端点二阶导 0），分段三次 Hermite 采样。闭包按值捕获快照/
+        // 列表指针（litLists 临时对象不捕获）
+        auto sampleSpline = [L, litPts](GeoSpline *g) {
+            g->pts.clear();
+            std::vector<std::pair<double, double>> P;
+            if (litPts.empty()) {
+                for (const auto &p : L->points) P.emplace_back(p.first, p.second);
+            } else {
+                P = litPts;
+            }
+            const size_t n = P.size();
+            if (n < 2) return;
+            std::vector<double> t(n, 0.0);
+            for (size_t i = 1; i < n; ++i) {
+                const double dx = P[i].first - P[i - 1].first;
+                const double dy = P[i].second - P[i - 1].second;
+                t[i] = t[i - 1] + std::sqrt(dx * dx + dy * dy);
+            }
+            const double tmax = t[n - 1] > 0 ? t[n - 1] : 1.0;
+            for (size_t i = 0; i < n; ++i) t[i] /= tmax;
+            // 三弯矩方程（自然样条）：h[i]=t[i+1]-t[i]，内部点
+            // 2(h[i-1]+h[i])M[i] + h[i-1]M[i-1] + h[i]M[i+1]
+            //   = 6((Δy[i]/h[i]) − (Δy[i-1]/h[i-1]))，追赶法求解
+            auto solveM = [&](const std::vector<double> &val) {
+                std::vector<double> M(n, 0.0);
+                if (n <= 2) return M;
+                const int m = (int)n - 2;
+                std::vector<double> a(m, 0.0), b(m), c(m, 0.0), d(m);
+                for (int i = 0; i < m; ++i) {
+                    const int k = i + 1;
+                    const double h0 = t[k] - t[k - 1];
+                    const double h1 = t[k + 1] - t[k];
+                    a[i] = h0;
+                    b[i] = 2.0 * (h0 + h1);
+                    c[i] = h1;
+                    d[i] = 6.0 * ((val[k + 1] - val[k]) / h1
+                                - (val[k] - val[k - 1]) / h0);
+                }
+                for (int i = 1; i < m; ++i) {
+                    const double w = a[i] / b[i - 1];
+                    b[i] -= w * c[i - 1];
+                    d[i] -= w * d[i - 1];
+                }
+                std::vector<double> x(m);
+                x[m - 1] = d[m - 1] / b[m - 1];
+                for (int i = m - 2; i >= 0; --i) {
+                    x[i] = (d[i] - c[i] * x[i + 1]) / b[i];
+                }
+                for (int i = 0; i < m; ++i) M[i + 1] = x[i];
+                return M;
+            };
+            std::vector<double> vx(n), vy(n);
+            for (size_t i = 0; i < n; ++i) {
+                vx[i] = P[i].first;
+                vy[i] = P[i].second;
+            }
+            const std::vector<double> Mx = solveM(vx);
+            const std::vector<double> My = solveM(vy);
+            // 每段 24 采样（三次 Hermite：P + M 二阶导口径）
+            const int SEG = 24;
+            for (size_t i = 0; i + 1 < n; ++i) {
+                const double h = t[i + 1] - t[i];
+                if (h <= 0) continue;
+                for (int s = 0; s < SEG; ++s) {
+                    const double u = (double)s / SEG;
+                    const double tt = t[i] + u * h;
+                    const double A = (t[i + 1] - tt) / h;
+                    const double B = (tt - t[i]) / h;
+                    const double x = A * vx[i] + B * vx[i + 1]
+                        + (A * A * A - A) * Mx[i] * h * h / 6.0
+                        + (B * B * B - B) * Mx[i + 1] * h * h / 6.0;
+                    const double y = A * vy[i] + B * vy[i + 1]
+                        + (A * A * A - A) * My[i] * h * h / 6.0
+                        + (B * B * B - B) * My[i + 1] * h * h / 6.0;
+                    g->pts.push_back(x);
+                    g->pts.push_back(y);
+                }
+            }
+            g->pts.push_back(P[n - 1].first);
+            g->pts.push_back(P[n - 1].second);
+        };
+        sampleSpline(sp.get());
+        if (!lit) {
+            sp->splineCalc = sampleSpline;
+            sp->inputs = { L };
+        }
+        made = std::move(sp);
+        return true;
+    }
+    if (cmdLower == "beziercurve" && a.size() == 4) {
+        std::vector<GeoPoint *> cps;
+        for (const std::string &s : a) {
+            GeoPoint *p = resolvePointArg(const_cast<std::string &>(s));
+            if (!p) {
+                lastError = "BezierCurve 需要（控制点, 控制点, 控制点, 控制点）";
+                made = nullptr;
+                return true;
+            }
+            cps.push_back(p);
+        }
+        auto sp = std::make_unique<GeoSpline>(true);
+        sp->bezier = true;
+        sp->cmdName = "BezierCurve";
+        sp->cmdArgs = a;
+        auto sampleBezier = [cps](GeoSpline *g) {
+            g->pts.clear();
+            const int SAMPLES = 48;
+            for (int s = 0; s <= SAMPLES; ++s) {
+                const double t = (double)s / SAMPLES;
+                const double u = 1.0 - t;
+                const double x = u * u * u * cps[0]->x + 3 * u * u * t * cps[1]->x
+                    + 3 * u * t * t * cps[2]->x + t * t * t * cps[3]->x;
+                const double y = u * u * u * cps[0]->y + 3 * u * u * t * cps[1]->y
+                    + 3 * u * t * t * cps[2]->y + t * t * t * cps[3]->y;
+                g->pts.push_back(x);
+                g->pts.push_back(y);
+            }
+        };
+        sampleBezier(sp.get());
+        sp->splineCalc = sampleBezier;
+        sp->inputs = { cps[0], cps[1], cps[2], cps[3] };
+        sp->update();
+        made = std::move(sp);
+        return true;
+    }
+
     // ---------- 1.0.6.3 列表指令补齐与图表指令 ----------
     // 实参列表支持标签或 {…} 字面量（字面量产物为静态，不挂重算闭包——
     // 临时字面量对象不入构造列表，闭包捕获会悬垂）；数值实参可含数值对象
@@ -16588,6 +16752,8 @@ void Kernel::algebraRows(std::vector<AlgebraRow> &out) const
         case GeoType::Locus: r.type = "locus"; break;     // 142包
         case GeoType::Image: r.type = "image"; break;     // 158包
         case GeoType::Sector: r.type = "sector"; break;   // 158包 GGB对齐
+        case GeoType::Spline: r.type = "spline"; break;   // 159包 GGB对齐第三批
+        case GeoType::BezierCurve: r.type = "beziercurve"; break;
         case GeoType::Curve3: r.type = "curve3"; break;   // 1.2.0.6
         case GeoType::Conic3: r.type = "conic"; break;
         case GeoType::Cone: r.type = "cone"; break;
@@ -18433,6 +18599,18 @@ GeoElement *Kernel::pickObject(double px, double py)
                     if (dd < d) d = dd;
                 }
             }
+        } else if (t == GeoType::Spline || t == GeoType::BezierCurve) {
+            // 159包 GGB对齐：样条/贝塞尔拾取（同 GeoLocus 口径）
+            GeoSpline *S = static_cast<GeoSpline *>(g);
+            d = 1e18;
+            if (S->pts.size() >= 4) {
+                for (size_t s = 0; s + 3 < S->pts.size(); s += 2) {
+                    double dd = PtSegDist(px, py,
+                                          view.px(S->pts[s]), view.py(S->pts[s + 1]),
+                                          view.px(S->pts[s + 2]), view.py(S->pts[s + 3]));
+                    if (dd < d) d = dd;
+                }
+            }
         } else if (t == GeoType::Conic2) {
             // 1.2.0.2 圆锥曲线拾取：参数采样折线段距（椭圆 96/双曲线两支各 48/
             // 抛物线 64，与渲染同参数化口径）
@@ -18670,6 +18848,8 @@ std::string Kernel::propsOf(const std::string &label) const
     case GeoType::Conic2: ty = "conic2"; break;   // 1.2.0.2
     case GeoType::Locus: ty = "locus"; break;     // 142包
     case GeoType::Sector: ty = "sector"; break;   // 158包 GGB对齐
+    case GeoType::Spline: ty = "spline"; break;   // 159包 GGB对齐第三批
+    case GeoType::BezierCurve: ty = "beziercurve"; break;
     case GeoType::Curve3: ty = "curve3"; break;   // 1.2.0.6
     case GeoType::Polygon: ty = "polygon"; break;
     case GeoType::Function: ty = "function"; break;
@@ -19073,6 +19253,16 @@ static void CopyGeoState(GeoElement *dst, GeoElement *src)
             d2->q = s2->q;
             d2->pts = s2->pts;
             d2->locusCalc = s2->locusCalc;
+            break;
+        }
+        case GeoType::Spline:
+        case GeoType::BezierCurve: {
+            GeoSpline *d2 = static_cast<GeoSpline *>(dst);
+            GeoSpline *s2 = static_cast<GeoSpline *>(src);
+            d2->bezier = s2->bezier;
+            d2->cps = s2->cps;
+            d2->pts = s2->pts;
+            d2->splineCalc = s2->splineCalc;
             break;
         }
         case GeoType::Sector: {
@@ -22001,6 +22191,23 @@ void Kernel::render(std::vector<DrawCmd> &out)
             for (size_t t = 0; t + 1 < L->pts.size(); t += 2) {
                 d.pts.push_back((float)view.px(L->pts[t]));
                 d.pts.push_back((float)view.py(L->pts[t + 1]));
+            }
+            out.push_back(std::move(d));
+            break;
+        }
+        case GeoType::Spline:
+        case GeoType::BezierCurve: {
+            // 159包 GGB对齐：样条/贝塞尔折线渲染（同 GeoLocus 口径）
+            GeoSpline *S = static_cast<GeoSpline *>(g);
+            if (S->pts.size() < 4) break;
+            DrawCmd d;
+            d.op = DrawOp::Polyline;
+            d.color = ObjectColor(S->color, darkTheme);
+            d.lineWidth = S->lineThickness / 3.0f;
+            d.pts.reserve(S->pts.size());
+            for (size_t t = 0; t + 1 < S->pts.size(); t += 2) {
+                d.pts.push_back((float)view.px(S->pts[t]));
+                d.pts.push_back((float)view.py(S->pts[t + 1]));
             }
             out.push_back(std::move(d));
             break;
@@ -25805,6 +26012,16 @@ std::string Kernel::getXml() const
                 o += "<startPoint a2=\"" + XmlEsc(S->p2->label) + "\"/>\n";
             }
             o += "<fillAlpha val=\"" + NumA(S->fillAlpha) + "\"/>\n";
+            break;
+        }
+        case GeoType::Spline:
+        case GeoType::BezierCurve: {
+            // 159包 GGB对齐：command 重放自动重建（Spline(列表)/
+            // BezierCurve(P1..P4)），element 只带样式
+            GeoSpline *S = static_cast<GeoSpline *>(g);
+            AppendCommandXml(o, *S);
+            AppendElementHead(o, *S, S->bezier ? "beziercurve" : "spline");
+            AppendLineStyle(o, S->lineThickness);
             break;
         }
         case GeoType::Line: {
