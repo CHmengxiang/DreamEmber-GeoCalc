@@ -4907,6 +4907,7 @@ std::string MacroTypeName(GeoType t)
     case GeoType::Angle: return "angle";
     case GeoType::Conic2: return "conic";
     case GeoType::Locus: return "locus";
+    case GeoType::Sector: return "sector";
     default: return "other";
     }
 }
@@ -11730,6 +11731,308 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         return true;
     }
 
+    // ---------- 158包 GGB 对齐第一批：Append / Difference / Roots / Iteration ----------
+    // Append(list1, list2)：两列表拼接（数值列表；点列表拼接按点序）
+    if (cmdLower == "append" && a.size() == 2) {
+        bool lit1 = false, lit2 = false;
+        GeoList *L1 = listArg(a[0], lit1, true);
+        if (!L1) { made = nullptr; return true; }
+        GeoList *L2 = listArg(a[1], lit2, true);
+        if (!L2) { made = nullptr; return true; }
+        if (L1->isPointList() != L2->isPointList()) {
+            lastError = "Append 需要同为数值列表或同为点列表";
+            made = nullptr;
+            return true;
+        }
+        if (L1->isMatrix || L2->isMatrix) {
+            lastError = "Append 不支持矩阵";
+            made = nullptr;
+            return true;
+        }
+        auto out = std::make_unique<GeoList>();
+        GeoList *s1 = L1, *s2 = L2;
+        auto bake = [s1, s2](GeoList *g) {
+            g->values = s1->values;
+            g->values.insert(g->values.end(), s2->values.begin(), s2->values.end());
+            g->points = s1->points;
+            g->points.insert(g->points.end(), s2->points.begin(), s2->points.end());
+        };
+        out->cmdName = "Append";
+        out->cmdArgs = a;
+        if (L1->isPointList()) out->visible = true;
+        if (lit1 && lit2) {
+            bake(out.get());
+        } else {
+            out->calc = bake;
+            out->inputs = { L1, L2 };
+            out->update();
+        }
+        made = std::move(out);
+        return true;
+    }
+    // Difference(list1, list2)：list1 中不在 list2 的元素（保序去重口径同
+    // Unique；数值列表）
+    if (cmdLower == "difference" && a.size() == 2) {
+        bool lit1 = false, lit2 = false;
+        GeoList *L1 = listArg(a[0], lit1, true);
+        if (!L1) { made = nullptr; return true; }
+        GeoList *L2 = listArg(a[1], lit2, true);
+        if (!L2) { made = nullptr; return true; }
+        if (L1->isPointList() || L2->isPointList() || L1->isMatrix || L2->isMatrix) {
+            lastError = "Difference 需要数值列表";
+            made = nullptr;
+            return true;
+        }
+        auto out = std::make_unique<GeoList>();
+        GeoList *s1 = L1, *s2 = L2;
+        auto bake = [s1, s2](GeoList *g) {
+            std::vector<double> keep;
+            for (double x : s1->values) {
+                bool in2 = false;
+                for (double y : s2->values) {
+                    if (y == x) { in2 = true; break; }
+                }
+                if (!in2) {
+                    bool seen = false;
+                    for (double z : keep) {
+                        if (z == x) { seen = true; break; }
+                    }
+                    if (!seen) keep.push_back(x);
+                }
+            }
+            g->values = keep;
+        };
+        out->cmdName = "Difference";
+        out->cmdArgs = a;
+        if (lit1 && lit2) {
+            bake(out.get());
+        } else {
+            out->calc = bake;
+            out->inputs = { L1, L2 };
+            out->update();
+        }
+        made = std::move(out);
+        return true;
+    }
+    // Roots(f)：多项式全部实根（复根走 CSolve；多项式 DK 精解 +
+    // 升序去重同 Solve 口径）
+    if (cmdLower == "roots" && a.size() == 1) {
+        GeoFunction *f = resolveFunctionArg(a[0]);
+        if (!f) {
+            // 158包：refs 模式重解析（滑条/数值引用形 Roots(x^2-sl)；
+            // resolveFunctionArg 非 refs 解析拒滑条引用，同 CSolve 157包口径）
+            std::string berr;
+            Expr bx;
+            bool refsOk = bx.parse(a[0], berr, std::string(), true)
+                && bx.containsX();
+            if (refsOk) {
+                for (const std::string &rn : bx.refs()) {
+                    GeoElement *ge = lookup(rn);
+                    if (dynamic_cast<GeoNumeric *>(ge) == nullptr
+                        && dynamic_cast<GeoFunction *>(ge) == nullptr) {
+                        refsOk = false;
+                        break;
+                    }
+                }
+            }
+            if (!refsOk) { made = nullptr; return true; }
+            auto anon = std::make_unique<GeoFunction>();
+            anon->src = a[0];
+            anon->body = std::move(bx);
+            f = anon.release();
+            lastError.clear();
+        }
+        // 依赖收集（匿名函数 refDeps 空：按 body.refs() 现查，同 Solve 口径）
+        std::vector<std::pair<std::string, GeoNumeric *>> rdeps;
+        std::vector<std::pair<std::string, GeoFunction *>> rfns;
+        for (const std::string &rn : f->body.refs()) {
+            GeoElement *ge = lookup(rn);
+            GeoNumeric *dn = dynamic_cast<GeoNumeric *>(ge);
+            if (dn != nullptr) { rdeps.emplace_back(rn, dn); continue; }
+            GeoFunction *gf = dynamic_cast<GeoFunction *>(ge);
+            if (gf != nullptr && gf->definable()) { rfns.emplace_back(rn, gf); continue; }
+        }
+        auto rootsOf = [f, rdeps, rfns](std::vector<double> &out) {
+            out.clear();
+            GeoFunction tmpF;
+            tmpF.body = f->body;
+            tmpF.refDeps = rdeps;
+            tmpF.fnDeps = rfns;
+            std::vector<double> c0;
+            if (PolyCoeffsFromFn(&tmpF, c0) && !c0.empty()) {
+                std::vector<CxVal> cr;
+                if (PolyRootsDK(c0, cr)) {
+                    for (const CxVal &r : cr) {
+                        if (std::fabs(r.im) < 1e-7 && std::isfinite(r.re)) {
+                            out.push_back(r.re);
+                        }
+                    }
+                    std::sort(out.begin(), out.end());
+                }
+            }
+        };
+        auto out = std::make_unique<GeoList>();
+        out->calc = [f, rootsOf](GeoList *g) { rootsOf(g->values); };
+        out->update();
+        out->cmdName = "Roots";
+        out->cmdArgs = { a[0] };
+        out->inputs = { f };
+        for (const auto &d : rdeps) out->inputs.push_back(d.second);
+        for (const auto &d : rfns) out->inputs.push_back(d.second);
+        made = std::move(out);
+        return true;
+    }
+    // Iteration(u, f(x), n[, start])：从 u 起对 f 迭代 n 次（官方口径：
+    // 结果 = f^n(u)；第四参 start 为迭代起点（与 u 不同口径时以 start 为准，
+    // 缺省 u）；n 须非负整数。f 为函数标签或含 x 的内联式
+    if (cmdLower == "iteration" && (a.size() == 3 || a.size() == 4)) {
+        double u = 0;
+        if (!numArg(a[0], u)) {
+            lastError = "Iteration 首参须为起始数值";
+            made = nullptr;
+            return true;
+        }
+        int n = 0;
+        double nd = 0;
+        if (!numArg(a[2], nd) || nd != llround(nd) || nd < 0) {
+            lastError = "迭代次数须为非负整数";
+            made = nullptr;
+            return true;
+        }
+        n = (int)nd;
+        GeoFunction *f = resolveFunctionArg(a[1]);
+        if (!f) {
+            // 158包：refs 模式重解析（滑条引用形 Iteration(1, sl*x, 3)）
+            std::string berr;
+            Expr bx;
+            bool refsOk = bx.parse(a[1], berr, std::string(), true)
+                && bx.containsX();
+            if (refsOk) {
+                for (const std::string &rn : bx.refs()) {
+                    GeoElement *ge = lookup(rn);
+                    if (dynamic_cast<GeoNumeric *>(ge) == nullptr
+                        && dynamic_cast<GeoFunction *>(ge) == nullptr) {
+                        refsOk = false;
+                        break;
+                    }
+                }
+            }
+            if (!refsOk) { made = nullptr; return true; }
+            auto anon = std::make_unique<GeoFunction>();
+            anon->src = a[1];
+            anon->body = std::move(bx);
+            f = anon.release();
+            lastError.clear();
+        }
+        std::vector<std::pair<std::string, GeoNumeric *>> sdeps;
+        std::vector<std::pair<std::string, GeoFunction *>> sfns;
+        bool unres = false;
+        for (const std::string &rn : f->body.refs()) {
+            GeoElement *ge = lookup(rn);
+            GeoNumeric *dn = dynamic_cast<GeoNumeric *>(ge);
+            if (dn != nullptr) { sdeps.emplace_back(rn, dn); continue; }
+            GeoFunction *gf = dynamic_cast<GeoFunction *>(ge);
+            if (gf != nullptr && gf->definable()) { sfns.emplace_back(rn, gf); continue; }
+            unres = true;
+            break;
+        }
+        if (unres) {
+            lastError = "函数引用须为数值或函数: " + f->body.refs().front();
+            made = nullptr;
+            return true;
+        }
+        double start = u;
+        if (a.size() == 4) {
+            if (!numArg(a[3], start)) {
+                lastError = "Iteration 第四参（起点）须为数值";
+                made = nullptr;
+                return true;
+            }
+        }
+        auto itCalc = [f, sdeps, sfns, start, n]() -> double {
+            GeoFunction tmpF;
+            tmpF.body = f->body;
+            tmpF.refDeps = sdeps;
+            tmpF.fnDeps = sfns;
+            double v = start;
+            for (int i = 0; i < n; ++i) v = tmpF.evalAt(v);
+            return v;
+        };
+        auto nn = std::make_unique<GeoNumeric>();
+        nn->isFree = false;
+        nn->cmdName = "Iteration";
+        nn->cmdArgs = a;
+        if (sdeps.empty() && sfns.empty()) {
+            nn->value = itCalc();
+        } else {
+            nn->calc = itCalc;
+            nn->update();
+            nn->inputs = { f };
+            for (const auto &d : sdeps) nn->inputs.push_back(d.second);
+            for (const auto &d : sfns) nn->inputs.push_back(d.second);
+        }
+        made = std::move(nn);
+        return true;
+    }
+
+    // ---------- 158包 GGB对齐：Sector / Arc / Semicircle ----------
+    // Sector(c, p1, p2[, filled])：圆心 c + 两半径端点 p1/p2 的扇形
+    //（默认填充）；Arc(c, p1, p2) 同形不填充；Semicircle(A, B) 直径半圆
+    //（圆心 = AB 中点依随两端点，端点 A/B）。三点随动（拖端点扇形跟随）
+    if (cmdLower == "semicircle" && a.size() == 2) {
+        GeoPoint *ea = resolvePointArg(a[0]);
+        GeoPoint *eb = resolvePointArg(a[1]);
+        if (!ea || !eb) {
+            lastError = "Semicircle 需要（直径端点, 直径端点）且对象须已存在";
+            made = nullptr;
+            return true;
+        }
+        auto s = std::make_unique<GeoSector>();
+        s->diamMode = true;
+        s->p1 = ea;
+        s->p2 = eb;
+        s->filled = true;
+        s->cmdName = "Semicircle";
+        s->cmdArgs = a;
+        s->inputs = { ea, eb };
+        s->update();
+        made = std::move(s);
+        return true;
+    }
+    if ((cmdLower == "sector" || cmdLower == "arc")
+        && (a.size() == 3 || a.size() == 4)) {
+        bool filled = (cmdLower != "arc");
+        if (a.size() == 4) {
+            Expr fe;
+            std::string err;
+            if (!fe.parse(a[3], err)) {
+                lastError = "第四参须为布尔填充开关（true/false）";
+                made = nullptr;
+                return true;
+            }
+            filled = fe.eval(0.0) != 0.0;
+        }
+        GeoPoint *c = resolvePointArg(a[0]);
+        GeoPoint *p1 = resolvePointArg(a[1]);
+        GeoPoint *p2 = resolvePointArg(a[2]);
+        if (!c || !p1 || !p2) {
+            lastError = "Sector/Arc 需要（圆心, 点, 点）且对象须已存在";
+            made = nullptr;
+            return true;
+        }
+        auto s = std::make_unique<GeoSector>();
+        s->c = c;
+        s->p1 = p1;
+        s->p2 = p2;
+        s->filled = filled;
+        s->cmdName = cmdLower == "sector" ? "Sector" : "Arc";
+        s->cmdArgs = a;
+        s->inputs = { c, p1, p2 };
+        s->update();
+        made = std::move(s);
+        return true;
+    }
+
     // ---------- 1.0.6.3 列表指令补齐与图表指令 ----------
     // 实参列表支持标签或 {…} 字面量（字面量产物为静态，不挂重算闭包——
     // 临时字面量对象不入构造列表，闭包捕获会悬垂）；数值实参可含数值对象
@@ -15851,6 +16154,7 @@ void Kernel::algebraRows(std::vector<AlgebraRow> &out) const
         case GeoType::Conic2: r.type = "conic2"; break;   // 1.2.0.2
         case GeoType::Locus: r.type = "locus"; break;     // 142包
         case GeoType::Image: r.type = "image"; break;     // 158包
+        case GeoType::Sector: r.type = "sector"; break;   // 158包 GGB对齐
         case GeoType::Curve3: r.type = "curve3"; break;   // 1.2.0.6
         case GeoType::Conic3: r.type = "conic"; break;
         case GeoType::Cone: r.type = "cone"; break;
@@ -17932,6 +18236,7 @@ std::string Kernel::propsOf(const std::string &label) const
     case GeoType::Circle: ty = "circle"; break;
     case GeoType::Conic2: ty = "conic2"; break;   // 1.2.0.2
     case GeoType::Locus: ty = "locus"; break;     // 142包
+    case GeoType::Sector: ty = "sector"; break;   // 158包 GGB对齐
     case GeoType::Curve3: ty = "curve3"; break;   // 1.2.0.6
     case GeoType::Polygon: ty = "polygon"; break;
     case GeoType::Function: ty = "function"; break;
@@ -18335,6 +18640,18 @@ static void CopyGeoState(GeoElement *dst, GeoElement *src)
             d2->q = s2->q;
             d2->pts = s2->pts;
             d2->locusCalc = s2->locusCalc;
+            break;
+        }
+        case GeoType::Sector: {
+            GeoSector *d2 = static_cast<GeoSector *>(dst);
+            GeoSector *s2 = static_cast<GeoSector *>(src);
+            d2->c = s2->c;
+            d2->p1 = s2->p1;
+            d2->p2 = s2->p2;
+            d2->diamMode = s2->diamMode;
+            d2->filled = s2->filled;
+            d2->fillAlpha = s2->fillAlpha;
+            d2->scalc = s2->scalc;
             break;
         }
         case GeoType::Segment: {
@@ -21253,6 +21570,54 @@ void Kernel::render(std::vector<DrawCmd> &out)
                 d.pts.push_back((float)view.py(L->pts[t + 1]));
             }
             out.push_back(std::move(d));
+            break;
+        }
+        case GeoType::Sector: {
+            // 158包 GGB对齐：扇形/弧/半圆渲染（圆心+两半径端点世界→像素；
+            // 填充扇形 FillPoly + 弧线 Arc，同 GeoAngle 口径）
+            GeoSector *S = static_cast<GeoSector *>(g);
+            if (!S->p1 || !S->p2) break;
+            // 直径模式（Semicircle(A,B)）：圆心现取两端点中点
+            double ccx = 0, ccy = 0;
+            if (S->diamMode) {
+                ccx = (S->p1->x + S->p2->x) / 2.0;
+                ccy = (S->p1->y + S->p2->y) / 2.0;
+            } else if (!S->c) {
+                break;
+            } else {
+                ccx = S->c->x;
+                ccy = S->c->y;
+            }
+            const double bx = view.px(ccx), by = view.py(ccy);
+            const double w0 = atan2(S->p1->y - ccy, S->p1->x - ccx);
+            const double w1 = atan2(S->p2->y - ccy, S->p2->x - ccx);
+            double ccw = w1 - w0;
+            while (ccw < 0) ccw += 2 * M_PI;
+            if (ccw < 1e-9) break;
+            // 半径 = 圆心到 p1 距离（像素）
+            double R = std::hypot(S->p1->x - ccx, S->p1->y - ccy)
+                       * view.xscale;
+            if (R < 2.0) break;
+            if (S->filled && S->fillAlpha > 0.003) {
+                DrawCmd fill;
+                fill.op = DrawOp::FillPoly;
+                fill.color = RgbaFromHex(darkTheme ? "#7FD1A8" : "#1C7E54", S->fillAlpha);
+                const int nseg = std::min(64, std::max(8, (int)std::ceil(ccw * 24.0 / M_PI)));
+                fill.pts.push_back((float)bx);
+                fill.pts.push_back((float)by);
+                for (int i = 0; i <= nseg; ++i) {
+                    const double t = (-w0 - ccw) + ccw * i / nseg;
+                    fill.pts.push_back((float)(bx + cos(t) * (float)R));
+                    fill.pts.push_back((float)(by + sin(t) * (float)R));
+                }
+                out.push_back(fill);
+            }
+            DrawCmd d;
+            d.op = DrawOp::Arc;
+            d.color = ObjectColor(S->color, darkTheme);
+            d.lineWidth = S->lineThickness / 3.0f;
+            d.pts = { (float)bx, (float)by, (float)R, (float)(-w0 - ccw), (float)(-w0) };
+            out.push_back(d);
             break;
         }
         case GeoType::Segment: {
@@ -24988,6 +25353,25 @@ std::string Kernel::getXml() const
             AppendCommandXml(o, *L);
             AppendElementHead(o, *L, "locus");
             AppendLineStyle(o, L->lineThickness);
+            break;
+        }
+        case GeoType::Sector: {
+            // 158包 GGB对齐：command 重放自动重建（Sector(c,p1,p2[,filled]) /
+            // Semicircle(A,B)），element 带三点引用（官方 sector 同位角点）
+            GeoSector *S = static_cast<GeoSector *>(g);
+            AppendCommandXml(o, *S);
+            AppendElementHead(o, *S, "sector");
+            AppendLineStyle(o, S->lineThickness);
+            if (!S->diamMode && S->c) {
+                o += "<startPoint a0=\"" + XmlEsc(S->c->label) + "\"/>\n";
+            }
+            if (S->p1) {
+                o += "<startPoint a1=\"" + XmlEsc(S->p1->label) + "\"/>\n";
+            }
+            if (S->p2) {
+                o += "<startPoint a2=\"" + XmlEsc(S->p2->label) + "\"/>\n";
+            }
+            o += "<fillAlpha val=\"" + NumA(S->fillAlpha) + "\"/>\n";
             break;
         }
         case GeoType::Line: {

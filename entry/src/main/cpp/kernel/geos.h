@@ -12,7 +12,8 @@
 namespace dreamember {
 
 enum class GeoType { Point, Segment, Line, Ray, Vector, Circle, Conic2, Polygon, Function, Numeric, Angle, List, Text,
-                     Surface, Sphere, Cylinder, Line3, Plane, Circle3, Conic3, Cone, Solid, Curve3, Locus, Image };
+                     Surface, Sphere, Cylinder, Line3, Plane, Circle3, Conic3, Cone, Solid, Curve3, Locus, Image,
+                     Sector };
 
 struct GeoColor {
     int r = 0, g = 0, b = 0;
@@ -134,6 +135,25 @@ public:
     void update() override { if (locusCalc) locusCalc(this); }
     std::string valueText() const override;
     std::string definitionText() const override;
+};
+
+// 158包 GGB 对齐：扇形/弧/半圆（Sector(圆心, 点1, 点2[, filled])、
+// Arc 同形不填充、Semicircle((A),(B)) 直径半圆）。几何 = 圆心 c +
+// 两半径端点 p1/p2（世界坐标随动），扇形角 = p1→p2 逆时针扫角；渲染走
+// DrawOp::FillPoly（填充）+ DrawOp::Arc（弧线）。XML 经 command 重放
+//（cmdName/cmdArgs）自动重建，element 行类型 "sector"/"arc"/"semicircle"
+class GeoSector : public GeoElement {
+public:
+    GeoSector() : GeoElement(GeoType::Sector) { color = {77, 77, 255}; }
+    GeoPoint *c = nullptr, *p1 = nullptr, *p2 = nullptr;   // 圆心 + 两半径端点
+    bool diamMode = false;      // 158包 Semicircle(A,B)：无圆心对象，
+                               // p1/p2 为直径端点，渲染/代数区现算中点
+    bool filled = true;        // Sector 默认填充；Arc 恒 false
+    double fillAlpha = 0.12;   // 扇形填充不透明度（同 GeoAngle 口径）
+    std::function<void(GeoSector *)> scalc;
+    void update() override { if (scalc) scalc(this); }
+    std::string valueText() const override { return cmdDefText(); }
+    std::string definitionText() const override { return cmdDefText(); }
 };
 
 // 158包 图片对象：画布位图（字节存内核 media 库、以标签为键；位置/尺寸

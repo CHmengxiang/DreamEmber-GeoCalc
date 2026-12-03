@@ -261,18 +261,23 @@ std::string ReplaceAns(const std::string &in)
 namespace {
 
 // 函数名 → 参数个数上限/下限（N6 扩充多参：mod/min/max/gcd/lcm/atan2/log(x,b)）
+// 158包：函数名大小写不敏感（Mod/GCD/LCM/Mod 与 mod/gcd/lcm 同——上游
+// GGB 函数名不分大小写；对象标签 refs 仍大小写敏感，仅内置函数匹配降级）
 bool FnArity(const std::string &n, int &lo, int &hi)
 {
-    if (n == "mod" || n == "gcd" || n == "lcm" || n == "atan2") { lo = 2; hi = 2; return true; }
-    if (n == "log") { lo = 1; hi = 2; return true; }
-    if (n == "min" || n == "max") { lo = 2; hi = 2; return true; }
+    std::string low;
+    low.reserve(n.size());
+    for (char ch : n) low += (char)tolower((unsigned char)ch);
+    if (low == "mod" || low == "gcd" || low == "lcm" || low == "atan2") { lo = 2; hi = 2; return true; }
+    if (low == "log") { lo = 1; hi = 2; return true; }
+    if (low == "min" || low == "max") { lo = 2; hi = 2; return true; }
     lo = 1;
     hi = 1;
     static const char *kFns[] = { "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh",
                                   "tanh", "exp", "ln", "log10", "sqrt", "abs", "sign",
-                                  "floor", "ceil", "round" };
+                                  "floor", "ceil", "round", "isprime" };
     for (const char *f : kFns) {
-        if (n == f) return true;
+        if (low == f) return true;
     }
     return false;
 }
@@ -336,7 +341,10 @@ bool IsCommandCallName(const std::string &n)
         "cone", "cube", "prism", "pyramid", "revolve", "tetrahedron",
         "dodecahedron", "icosahedron", "octahedron",
         "parallelplane", "perpendicularplane",
-        "sphericaldistance", "surfacearea", "volume"
+        "sphericaldistance", "surfacearea", "volume",
+        // 158包 GGB 对齐第一批（防劫持 + 嵌套实参实化）
+        "append", "difference", "roots", "iteration",
+        "sector", "arc", "semicircle"
     };
     std::string low;
     low.reserve(n.size());
@@ -386,6 +394,20 @@ double CallFnN(const std::string &n, const double *v, int argc)
         if (n == "floor") return floor(x);
         if (n == "ceil") return ceil(x);
         if (n == "round") return x >= 0 ? floor(x + 0.5) : ceil(x - 0.5);
+        if (n == "isprime") {
+            // 158包：仅正整数（≤2^53 精确整数域）判定；非整数/负数/非有限 → NaN
+            if (!std::isfinite(x)) return NAN;
+            const double t = x < 0 ? -x : x;
+            if (t != floor(t) || t > 9.007199254740992e15) return NAN;
+            unsigned long long v = (unsigned long long)t;
+            if (v < 2) return 0.0;
+            if (v < 4) return 1.0;
+            if (v % 2 == 0) return 0.0;
+            for (unsigned long long d = 3; d * d <= v; d += 2) {
+                if (v % d == 0) return 0.0;
+            }
+            return 1.0;
+        }
         return NAN;
     }
     // 双参（N6）
@@ -998,12 +1020,17 @@ private:
                     return nullptr;
                 }
                 int lo = 0, hi = 0;
-                if (!FnArity(name, lo, hi)) {
+                // 158包：内置函数名小写化匹配（Mod/mod 同——上游不分大小写）；
+                // UserCall 路径（函数名进 refs 查对象标签）仍用原名
+                std::string fnLow;
+                fnLow.reserve(name.size());
+                for (char ch : name) fnLow += (char)tolower((unsigned char)ch);
+                if (!FnArity(fnLow, lo, hi)) {
                     // 六十九包②：命令名（Integral 等）不是函数——独立出现
                     // 在表达式里=命令串被编辑破坏或嵌进运算（GGB 亦不允许
                     // 命令结果直接参与表达式），给语义明确的文案替代
                     // 「未知函数」误导
-                    if (IsCommandCallName(name)) {
+                    if (IsCommandCallName(fnLow)) {
                         err = name + " 是指令，只能单独使用，不能嵌在表达式中";
                         return nullptr;
                     }
@@ -1036,7 +1063,7 @@ private:
                     err = name + " 的参数个数不符";
                     return nullptr;
                 }
-                return mkCall(name, std::move(args));
+                return mkCall(fnLow, std::move(args));
             }
             if (name == "x" || name == "X") {
                 hasX = true;
