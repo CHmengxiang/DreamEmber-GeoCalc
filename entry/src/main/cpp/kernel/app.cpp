@@ -14033,6 +14033,225 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         return true;
     }
 
+    // 167包 GGB对齐第五批包3（一百九十六包）：文本族（上游
+    // AlgoTableText/AlgoFractionText/AlgoFormulaText/AlgoContinuedFraction/
+    // AlgoSplit 口径；画布 $…$ 段走 RaTeX，159包混排链）。
+    // TableText({{…},{…}}) → "行\n列\t"；FractionText(a/b 或 {a,b,…}) →
+    // \frac{a}{b}（列表两两配对）；FormulaText(表达式或对象) → $…$ LaTeX 段；
+    // ContinuedFraction(列表或数值) → 连分数文本；Split("串", 分隔符) →
+    // 多个无名文本（extras_ 发多产物）。
+    if (cmdLower == "tabletext" && a.size() == 1
+        && a[0].size() >= 2 && a[0].front() == '{' && a[0].back() == '}') {
+        bool litM = false;
+        GeoList *M = matrixArg(a[0], litM);
+        if (!M || !M->isMatrix || M->mrows < 1 || M->mcols < 1) {
+            lastError = "TableText 需要矩阵字面量 {{…},{…}}";
+            made = nullptr;
+            return true;
+        }
+        auto t = std::make_unique<GeoText>();
+        t->cmdName = "TableText";
+        t->cmdArgs = a;
+        // 矩阵字面量静态：一次定型（行\n列\t）
+        std::string s;
+        for (int r = 0; r < M->mrows; ++r) {
+            for (int c = 0; c < M->mcols; ++c) {
+                if (c) s += '\t';
+                s += FormatNum(M->values[(size_t)r * M->mcols + c]);
+            }
+            if (r + 1 < M->mrows) s += '\n';
+        }
+        t->text = s;
+        t->update();
+        made = std::move(t);
+        return true;
+    }
+    if (cmdLower == "fractiontext" && a.size() == 1) {
+        auto t = std::make_unique<GeoText>();
+        t->cmdName = "FractionText";
+        t->cmdArgs = a;
+        // 列表形式：两两配对 \frac{a}{b}；表达式 a/b 形式
+        if (!a[0].empty() && a[0].front() == '{') {
+            bool litL = false;
+            GeoList *L = listArg(a[0], litL);
+            if (!L || L->values.size() < 2) {
+                lastError = "FractionText 需要（分子, 分母）或列表 {a,b,…}";
+                made = nullptr;
+                return true;
+            }
+            const std::vector<double> snap = L->values;
+            auto build = [snap](GeoText *g) {
+                std::string s;
+                size_t k = 0;
+                while (k + 1 < snap.size()) {
+                    if (k) s += "  ";
+                    s += "\\frac{" + FormatNum(snap[k]) + "}{"
+                       + FormatNum(snap[k + 1]) + "}";
+                    k += 2;
+                }
+                if (k < snap.size()) {
+                    if (k) s += "  ";
+                    s += "\\frac{" + FormatNum(snap[k]) + "}{1}";
+                }
+                g->text = s;
+            };
+            t->calc = build;
+            t->update();
+            made = std::move(t);
+            return true;
+        }
+        // 表达式 a/b：顶层斜杠切分子分母
+        std::string inner = a[0];
+        size_t slash = std::string::npos;
+        int depth = 0;
+        for (size_t i = 0; i < inner.size(); ++i) {
+            if (inner[i] == '(' || inner[i] == '[') ++depth;
+            else if (inner[i] == ')' || inner[i] == ']') --depth;
+            else if (depth == 0 && inner[i] == '/') { slash = i; break; }
+        }
+        if (slash == std::string::npos) {
+            lastError = "FractionText 需要分数形式 a/b";
+            made = nullptr;
+            return true;
+        }
+        const std::string num = inner.substr(0, slash);
+        const std::string den = inner.substr(slash + 1);
+        t->text = "\\frac{" + num + "}{" + den + "}";
+        t->update();
+        made = std::move(t);
+        return true;
+    }
+    if (cmdLower == "formulatext" && a.size() == 1) {
+        auto t = std::make_unique<GeoText>();
+        t->cmdName = "FormulaText";
+        t->cmdArgs = a;
+        GeoElement *obj = lookup(a[0]);
+        if (obj) {
+            // 对象形式：显示对象的公式定义文本
+            t->segs.push_back({ false, a[0] });
+            t->refs.push_back(obj);
+            t->inputs.push_back(obj);
+        } else {
+            // 表达式形式：$…$ 段走 RaTeX（159包混排链）
+            t->text = "$" + a[0] + "$";
+        }
+        t->update();
+        made = std::move(t);
+        return true;
+    }
+    if (cmdLower == "continuedfraction" && a.size() == 1) {
+        auto t = std::make_unique<GeoText>();
+        t->cmdName = "ContinuedFraction";
+        t->cmdArgs = a;
+        // 数值形式 → 倒数展开（最多 12 项，整数即止）
+        Expr probe;
+        std::string perr;
+        GeoList *L = nullptr;
+        bool litL = false;
+        if (!a[0].empty() && a[0].front() == '{') {
+            L = listArg(a[0], litL);
+        }
+        if (L && L->values.size() >= 1) {
+            const std::vector<double> snap = L->values;
+            t->calc = [snap](GeoText *g) {
+                std::string s;
+                for (size_t k = 0; k < snap.size(); ++k) {
+                    if (k) s += " + 1/(";
+                    s += FormatNum(snap[k]);
+                    if (k) s += ")";
+                }
+                g->text = s;
+            };
+            t->update();
+            made = std::move(t);
+            return true;
+        }
+        if (!probe.parse(a[0], perr) || probe.containsX() || probe.containsY()) {
+            // 数值对象形式（ContinuedFraction(v)）
+            GeoNumeric *vn = dynamic_cast<GeoNumeric *>(lookup(a[0]));
+            if (!vn || !std::isfinite(vn->value)) {
+                lastError = "ContinuedFraction 需要列表或数值";
+                made = nullptr;
+                return true;
+            }
+            std::string s;
+            double v = vn->value;
+            for (int k = 0; k < 12; ++k) {
+                const double a2 = std::floor(v);
+                if (k) s += " + 1/(";
+                s += FormatNum(a2);
+                if (k) s += ")";
+                const double rem = v - a2;
+                if (rem < 1e-12) break;
+                v = 1.0 / rem;
+            }
+            t->text = s;
+            t->update();
+            made = std::move(t);
+            return true;
+        }
+        const double v0 = probe.eval(0.0);
+        if (!std::isfinite(v0)) {
+            lastError = "ContinuedFraction 数值未定义";
+            made = nullptr;
+            return true;
+        }
+        t->text = "[ ]";   // 展开在 update 后由 calc 快照填充
+        // 连分数展开：a0 + 1/(a1 + 1/(a2 + …))
+        std::string s;
+        double v = v0;
+        for (int k = 0; k < 12; ++k) {
+            const double a = std::floor(v);
+            if (k) s += " + 1/(";
+            s += FormatNum(a);
+            if (k) s += ")";
+            const double rem = v - a;
+            if (rem < 1e-12) break;
+            v = 1.0 / rem;
+        }
+        t->text = s;
+        t->update();
+        made = std::move(t);
+        return true;
+    }
+    if (cmdLower == "split" && a.size() == 2 && a[0].size() >= 2
+        && a[0].front() == '"') {
+        const std::string body = a[0].substr(1, a[0].size() - 2);
+        std::string sep = a[1];
+        // 分隔符可带引号（","）或不带（,）
+        if (sep.size() >= 2 && sep.front() == '"' && sep.back() == '"') {
+            sep = sep.substr(1, sep.size() - 2);
+        }
+        if (sep.empty()) {
+            lastError = "Split 分隔符不能为空";
+            made = nullptr;
+            return true;
+        }
+        std::vector<std::string> parts;
+        size_t start = 0;
+        while (true) {
+            const size_t p = body.find(sep, start);
+            if (p == std::string::npos) {
+                parts.push_back(body.substr(start));
+                break;
+            }
+            parts.push_back(body.substr(start, p - start));
+            start = p + sep.size();
+        }
+        for (const std::string &p : parts) {
+            auto t = std::make_unique<GeoText>();
+            t->cmdName = "Split";
+            t->text = p;
+            t->update();
+            extras_.push_back(std::move(t));
+        }
+        // 多发产物在 tryCommand 内直接入库（input() 对 made=nullptr
+        // 无错误会提前 return，跳过 inputImpl 尾部 flushExtras）
+        flushExtras();
+        made = nullptr;
+        lastError.clear();
+        return true;
+    }
     // Element(M, i, j)（1.0.7.6 二维寻址）：矩阵第 i 行 j 列元素 → 数值
     //（依随矩阵；越界/非矩阵拒绝。1 起下标口径同单参 Element，序号收数或
     // 数值对象现值）

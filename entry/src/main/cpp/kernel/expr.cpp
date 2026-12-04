@@ -5,6 +5,7 @@
 #include <complex>
 #include <cctype>
 #include <cstdio>
+#include <random>
 #include <cstdlib>
 #include <vector>
 
@@ -268,14 +269,22 @@ bool FnArity(const std::string &n, int &lo, int &hi)
     std::string low;
     low.reserve(n.size());
     for (char ch : n) low += (char)tolower((unsigned char)ch);
-    if (low == "mod" || low == "gcd" || low == "lcm" || low == "atan2") { lo = 2; hi = 2; return true; }
+    if (low == "mod" || low == "gcd" || low == "lcm" || low == "atan2"
+        || low == "ncr" || low == "npr") { lo = 2; hi = 2; return true; }
     if (low == "log") { lo = 1; hi = 2; return true; }
     if (low == "min" || low == "max") { lo = 2; hi = 2; return true; }
+    if (low == "random") { lo = 0; hi = 0; return true; }
     lo = 1;
     hi = 1;
     static const char *kFns[] = { "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh",
                                   "tanh", "exp", "ln", "log10", "sqrt", "abs", "sign",
-                                  "floor", "ceil", "round", "isprime" };
+                                  "floor", "ceil", "round", "isprime",
+                                  // 166包 GGB对齐第五批包3：内置函数差集第一批
+                                  //（上游 ParserFunctionsFactory 口径；cot/cotan 同义、
+                                  // cosec/csc、cosech/csch 同义、sgn=sign 别名）
+                                  "cot", "cotan", "sec", "csc", "cosec", "sech", "coth",
+                                  "csch", "cosech", "asinh", "acosh", "atanh", "cbrt",
+                                  "sgn", "fractionalpart", "deg", "log2" };
     for (const char *f : kFns) {
         if (low == f) return true;
     }
@@ -398,6 +407,16 @@ long long GcdLL(long long a, long long b)
 
 double CallFnN(const std::string &n, const double *v, int argc)
 {
+    if (argc == 0) {
+        // 166包：random() 无参 [0,1)（上游 random 函数式；expr.cpp 静态
+        // rng 固定种子——表达式路径无 Kernel 上下文，同会话序列确定）
+        if (n == "random") {
+            static std::mt19937 rng{ 123456789u };
+            std::uniform_real_distribution<double> uni(0.0, 1.0);
+            return uni(rng);
+        }
+        return NAN;
+    }
     if (argc == 1) {
         double x = v[0];
         if (n == "sin") return sin(x);
@@ -433,6 +452,56 @@ double CallFnN(const std::string &n, const double *v, int argc)
             }
             return 1.0;
         }
+        // 166包 GGB对齐第五批包3：三角/双曲补齐与工具函数（上游
+        // ParserFunctionsFactory 口径；cot/cotan、csc/cosec、csch/cosech
+        // 同义；sgn=sign 别名；deg 弧度→度；fractionalPart=x−⌊x⌋）
+        if (n == "cot" || n == "cotan") {
+            if (std::fabs(sin(x)) < 1e-15) return NAN;
+            return cos(x) / sin(x);
+        }
+        if (n == "sec") {
+            if (std::fabs(cos(x)) < 1e-15) return NAN;
+            return 1.0 / cos(x);
+        }
+        if (n == "csc" || n == "cosec") {
+            if (std::fabs(sin(x)) < 1e-15) return NAN;
+            return 1.0 / sin(x);
+        }
+        if (n == "sech") {
+            const double c = cosh(x);
+            if (c < 1e-15) return NAN;
+            return 1.0 / c;
+        }
+        if (n == "coth") {
+            const double t = tanh(x);
+            if (std::fabs(t) < 1e-15) return NAN;
+            return 1.0 / t;
+        }
+        if (n == "csch" || n == "cosech") {
+            const double s = sinh(x);
+            if (std::fabs(s) < 1e-15) return NAN;
+            return 1.0 / s;
+        }
+        if (n == "asinh") return asinh(x);
+        if (n == "acosh") {
+            if (x < 1) return NAN;
+            return acosh(x);
+        }
+        if (n == "atanh") {
+            if (std::fabs(x) >= 1) return NAN;
+            return atanh(x);
+        }
+        if (n == "cbrt") return cbrt(x);
+        if (n == "sgn") return x > 0 ? 1.0 : (x < 0 ? -1.0 : 0.0);
+        if (n == "fractionalpart") {
+            if (!std::isfinite(x)) return NAN;
+            return x - std::floor(x);
+        }
+        if (n == "deg") return x * 180.0 / M_PI;
+        if (n == "log2") {
+            if (x <= 0) return NAN;
+            return std::log2(x);
+        }
         return NAN;
     }
     // 双参（N6）
@@ -459,6 +528,21 @@ double CallFnN(const std::string &n, const double *v, int argc)
         // 上游 Log(base, value)：底数在前（Log(2, 8) = 3）
         if (a <= 0 || a == 1 || b <= 0) return NAN;
         return log(b) / log(a);
+    }
+    // 166包：ncr/npr（组合/排列；非整数/负数 → NaN）
+    if (n == "ncr" || n == "npr") {
+        long long ia = llround(a), ib = llround(b);
+        if (fabs(a - ia) > 1e-9 || fabs(b - ib) > 1e-9) return NAN;
+        if (ia < 0 || ib < 0 || ib > ia) return NAN;
+        double acc = 1.0;
+        for (long long i = 0; i < ib; ++i) {
+            acc *= (double)(ia - i);
+        }
+        if (n == "npr") return acc;
+        for (long long i = 0; i < ib; ++i) {
+            acc /= (double)(i + 1);
+        }
+        return acc;
     }
     return NAN;
 }

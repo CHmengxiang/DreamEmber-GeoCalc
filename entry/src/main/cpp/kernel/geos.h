@@ -587,6 +587,8 @@ public:
     GeoPoint *anchor = nullptr;       // 依附点（可空）
     std::vector<std::pair<bool, std::string>> segs;
     std::vector<GeoElement *> refs;
+    // 167包：依随文本（FractionText 列表形式等）——update 末尾重拼
+    std::function<void(GeoText *)> calc;
 
     void update() override
     {
@@ -607,6 +609,7 @@ public:
             }
             text = s;
         }
+        if (calc) calc(this);
     }
     std::string valueText() const override { return text; }
     std::string definitionText() const override
