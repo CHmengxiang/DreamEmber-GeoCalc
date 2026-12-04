@@ -11734,40 +11734,193 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
     }
 
     // ---------- 158包 GGB 对齐第一批：Append / Difference / Roots / Iteration ----------
-    // Append(list1, list2)：两列表拼接（数值列表；点列表拼接按点序）
+    // Append(list, elem) / Append(elem, list)：上游 AlgoAppend 口径——末尾
+    // 追加 / 头部前插**单元素**（冒烟发现原「两列表拼接」口径偏差，修复包
+    // 吸收：标量/点/列表元素均可，列表元素成嵌套子列表；多列表拼接是 Join）
     if (cmdLower == "append" && a.size() == 2) {
         bool lit1 = false, lit2 = false;
         GeoList *L1 = listArg(a[0], lit1, true);
-        if (!L1) { made = nullptr; return true; }
         GeoList *L2 = listArg(a[1], lit2, true);
-        if (!L2) { made = nullptr; return true; }
-        if (L1->isPointList() != L2->isPointList()) {
-            lastError = "Append 需要同为数值列表或同为点列表";
-            made = nullptr;
-            return true;
+        // 列表实参 = 解析成功的一侧（另一侧为元素）；首参非列表 = 前插形
+        GeoList *L = L1 ? L1 : L2;
+        const bool prepend = (L1 == nullptr);
+        if (!L) {
+            lastError = "Append 须有一个列表实参（Append(l, 元素) 追加 / Append(元素, l) 前插）";
+            made = nullptr; return true;
         }
-        if (L1->isMatrix || L2->isMatrix) {
-            lastError = "Append 不支持矩阵";
-            made = nullptr;
-            return true;
+        const std::string &elemArg = prepend ? a[0] : a[1];
+        lastError.clear();   // 元素侧 listArg 失败留下的残留（元素解析自行报错）
+        // 元素解析：{…} 列表（嵌套）/ (x,y) 点字面量 / 点标签 / 数值标签 /
+        // 数值整式（其余一律报错）
+        GeoList *EL = nullptr;
+        bool elemLit = false;
+        if (!elemArg.empty() && elemArg.front() == '{') {
+            EL = listArg(elemArg, elemLit, true);
+            if (!EL) { made = nullptr; return true; }
+            if (EL->isPointList()) {
+                lastError = "Append 列表元素不能是点列表";
+                made = nullptr; return true;
+            }
+        }
+        bool ptLit = false;
+        double px = 0, py = 0;
+        if (!EL && elemArg.size() >= 2 && elemArg.front() == '(' && elemArg.back() == ')') {
+            const std::string co = Trim(elemArg.substr(1, elemArg.size() - 2));
+            const size_t comma = co.find(',');
+            if (comma == std::string::npos) {
+                lastError = "Append 点元素格式：(x, y)";
+                made = nullptr; return true;
+            }
+            Expr ex, ey;
+            std::string e1, e2;
+            if (!ex.parse(Trim(co.substr(0, comma)), e1)
+                || !ey.parse(Trim(co.substr(comma + 1)), e2)) {
+                lastError = "Append 点元素坐标无法解析: " + elemArg;
+                made = nullptr; return true;
+            }
+            if (ex.containsX() || ex.containsY() || ey.containsX() || ey.containsY()) {
+                lastError = "Append 点元素坐标不能含 x/y: " + elemArg;
+                made = nullptr; return true;
+            }
+            px = ex.eval(0.0); py = ey.eval(0.0);
+            if (!std::isfinite(px) || !std::isfinite(py)) {
+                lastError = "Append 点元素坐标不是有限数: " + elemArg;
+                made = nullptr; return true;
+            }
+            ptLit = true;
+        }
+        GeoPoint *EP = nullptr;
+        GeoNumeric *EN = nullptr;
+        if (!EL && !ptLit) {
+            GeoElement *o = lookup(elemArg);
+            if (dynamic_cast<GeoPoint *>(o)) EP = static_cast<GeoPoint *>(o);
+            else if (dynamic_cast<GeoList *>(o)) EL = static_cast<GeoList *>(o);
+            else if (dynamic_cast<GeoNumeric *>(o)) EN = static_cast<GeoNumeric *>(o);
+        }
+        double elemVal = 0;
+        bool elemValLit = false;
+        if (!EL && !ptLit && !EP && !EN) {
+            Expr e;
+            std::string err;
+            if (!e.parse(elemArg, err) || e.containsX() || e.containsY()
+                || !e.refs().empty()) {
+                lastError = "Append 元素无法解析（须标量/点/列表）: " + elemArg;
+                made = nullptr; return true;
+            }
+            elemVal = e.eval(0.0);
+            elemValLit = true;
+            if (!std::isfinite(elemVal)) {
+                lastError = "Append 元素不是有限数: " + elemArg;
+                made = nullptr; return true;
+            }
+        }
+        // 类型一致：点列表收点元素，数值列表收标量/列表元素
+        if (L->isPointList() && !(EP || ptLit)) {
+            lastError = "Append 点列表的元素须为点";
+            made = nullptr; return true;
+        }
+        if (!L->isPointList() && (EP || ptLit)) {
+            lastError = "Append 数值列表的元素不能是点";
+            made = nullptr; return true;
         }
         auto out = std::make_unique<GeoList>();
-        GeoList *s1 = L1, *s2 = L2;
-        auto bake = [s1, s2](GeoList *g) {
-            g->values = s1->values;
-            g->values.insert(g->values.end(), s2->values.begin(), s2->values.end());
-            g->points = s1->points;
-            g->points.insert(g->points.end(), s2->points.begin(), s2->points.end());
-        };
         out->cmdName = "Append";
         out->cmdArgs = a;
-        if (L1->isPointList()) out->visible = true;
-        if (lit1 && lit2) {
-            bake(out.get());
-        } else {
+        if (L->isPointList()) out->visible = true;
+        // 嵌套子列表重建：从 L 的扁平 values + subPos 抽回 ownVals，再并入
+        // 元素子列表（前插/追加两序）
+        // 字面元素列表深拷（litLists 临时对象随输入销毁，直引会悬垂；
+        // 标签形元素是长期对象直引即可）。深拷体随 bake 移交 ownSubs
+        //（bake 首行 clear 后才能 move，否则被清掉）。shared_ptr 满足
+        // std::function 可拷贝要求（unique_ptr 不可拷贝）
+        std::shared_ptr<GeoList> elemSubOwned;
+        if (elemLit && EL) {
+            elemSubOwned = std::make_shared<GeoList>();
+            elemSubOwned->values = EL->values;
+            elemSubOwned->points = EL->points;
+            elemSubOwned->pointRefs = EL->pointRefs;
+            elemSubOwned->isMatrix = EL->isMatrix;
+            elemSubOwned->mrows = EL->mrows;
+            elemSubOwned->mcols = EL->mcols;
+            elemSubOwned->src = EL->src;
+        }
+        auto bake = [L, elemSubOwned, EL, EP, EN,
+                     ptLit, px, py, elemVal, elemValLit,
+                     prepend](GeoList *g) {
+            g->values.clear();
+            g->points.clear();
+            g->pointRefs.clear();
+            g->subs.clear();
+            g->subPos.clear();
+            g->ownSubs.clear();
+            GeoList *E = EL;
+            if (elemSubOwned) {
+                // 每次 bake 重建 fresh 拷贝（clear 后 push，幂等：calc
+                // 级联重跑 bake 不会把已 move 的子列表掏空）。GeoList
+                // 不可拷贝构造（项目口径 deepCopyFrom），字段直拷
+                auto sub = std::make_unique<GeoList>();
+                sub->values = elemSubOwned->values;
+                sub->points = elemSubOwned->points;
+                sub->pointRefs = elemSubOwned->pointRefs;
+                sub->isMatrix = elemSubOwned->isMatrix;
+                sub->mrows = elemSubOwned->mrows;
+                sub->mcols = elemSubOwned->mcols;
+                sub->src = elemSubOwned->src;
+                g->ownSubs.push_back(std::move(sub));
+                E = g->ownSubs.back().get();
+            }
+            if (E) {
+                // 结构重建：subPos[k] = 第 k 个子列表前的**自有值**个数
+                //（非扁平下标）；扁平 values 前插 = E.values ++ L.values，
+                // 追加 = L.values ++ E.values（L.values 已按序摊平）
+                if (prepend) {
+                    g->subs.push_back(E);
+                    g->subPos.push_back(0);
+                    for (size_t k = 0; k < L->subs.size(); ++k) {
+                        g->subs.push_back(L->subs[k]);
+                        g->subPos.push_back(L->subPos[k]);
+                    }
+                    g->values.insert(g->values.end(), E->values.begin(), E->values.end());
+                } else {
+                    g->subs = L->subs;
+                    g->subPos = L->subPos;
+                    g->subs.push_back(E);
+                    size_t ownCnt = L->values.size();
+                    for (GeoList *s : L->subs) ownCnt -= s->values.size();
+                    g->subPos.push_back(ownCnt);
+                }
+                g->values.insert(g->values.end(), L->values.begin(), L->values.end());
+                if (!prepend) g->values.insert(g->values.end(), E->values.begin(), E->values.end());
+                return;
+            }
+            if (L->isPointList()) {
+                if (prepend) {
+                    if (EP) { g->points.push_back({ EP->x, EP->y }); g->pointRefs.push_back(EP->label); }
+                    else { g->points.push_back({ px, py }); g->pointRefs.push_back(""); }
+                }
+                g->points.insert(g->points.end(), L->points.begin(), L->points.end());
+                g->pointRefs.insert(g->pointRefs.end(), L->pointRefs.begin(), L->pointRefs.end());
+                if (!prepend) {
+                    if (EP) { g->points.push_back({ EP->x, EP->y }); g->pointRefs.push_back(EP->label); }
+                    else { g->points.push_back({ px, py }); g->pointRefs.push_back(""); }
+                }
+                return;
+            }
+            if (prepend) g->values.push_back(EN ? EN->value : elemVal);
+            g->values.insert(g->values.end(), L->values.begin(), L->values.end());
+            if (!prepend) g->values.push_back(EN ? EN->value : elemVal);
+        };
+        std::vector<GeoElement *> inputs;
+        bool anyLit = lit1 || lit2 || elemLit || elemValLit || ptLit;
+        if (!lit1 && L1) inputs.push_back(L1);
+        if (!lit2 && L2) inputs.push_back(L2);
+        if (EL && !elemLit) inputs.push_back(EL);
+        if (EP) inputs.push_back(EP);
+        if (EN) inputs.push_back(EN);
+        bake(out.get());
+        if (!anyLit && !inputs.empty()) {
             out->calc = bake;
-            out->inputs = { L1, L2 };
-            out->update();
+            out->inputs = std::move(inputs);
         }
         made = std::move(out);
         return true;
@@ -12413,7 +12566,10 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
     // ---------- 158包 GGB对齐：Sector / Arc / Semicircle ----------
     // Sector(c, p1, p2[, filled])：圆心 c + 两半径端点 p1/p2 的扇形
     //（默认填充）；Arc(c, p1, p2) 同形不填充；Semicircle(A, B) 直径半圆
-    //（圆心 = AB 中点依随两端点，端点 A/B）。三点随动（拖端点扇形跟随）
+    //（圆心 = AB 中点依随两端点，端点 A/B）。三点随动（拖端点扇形跟随）。
+    // 冒烟修复（上游 AlgoSemicircle 考据）：Semicircle = 无填充弧线，
+    // α = atan2(B−A)、弧长 π（A→B 逆时针、AB 左侧半圆），diamMode 渲染
+    // 分支专用此方向口径
     if (cmdLower == "semicircle" && a.size() == 2) {
         GeoPoint *ea = resolvePointArg(a[0]);
         GeoPoint *eb = resolvePointArg(a[1]);
@@ -12426,7 +12582,7 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         s->diamMode = true;
         s->p1 = ea;
         s->p2 = eb;
-        s->filled = true;
+        s->filled = false;   // 上游 GeoConicPart(ARC)：纯弧线无填充
         s->cmdName = "Semicircle";
         s->cmdArgs = a;
         s->inputs = { ea, eb };
@@ -22229,10 +22385,17 @@ void Kernel::render(std::vector<DrawCmd> &out)
                 ccy = S->c->y;
             }
             const double bx = view.px(ccx), by = view.py(ccy);
-            const double w0 = atan2(S->p1->y - ccy, S->p1->x - ccx);
-            const double w1 = atan2(S->p2->y - ccy, S->p2->x - ccx);
-            double ccw = w1 - w0;
-            while (ccw < 0) ccw += 2 * M_PI;
+            // 直径模式（Semicircle）：上游 AlgoSemicircle.compute 口径——
+            // α = atan2(B−A)（弦向），弧 [α, α+π] 世界逆时针（A→B 左侧
+            // 半圆，AB 水平时即上半圆）；普通 Sector/Arc 仍取两半径端点角差
+            const double w0 = S->diamMode
+                ? atan2(S->p2->y - S->p1->y, S->p2->x - S->p1->x)
+                : atan2(S->p1->y - ccy, S->p1->x - ccx);
+            const double ccw = S->diamMode ? M_PI : [&] {
+                double d = atan2(S->p2->y - ccy, S->p2->x - ccx) - w0;
+                while (d < 0) d += 2 * M_PI;
+                return d;
+            }();
             if (ccw < 1e-9) break;
             // 半径 = 圆心到 p1 距离（像素）
             double R = std::hypot(S->p1->x - ccx, S->p1->y - ccy)
