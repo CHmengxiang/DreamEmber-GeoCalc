@@ -359,7 +359,13 @@ bool IsCommandCallName(const std::string &n)
         "firstaxis", "majoraxis", "secondaxis", "minoraxis",
         "parameter", "polar", "conjugatediameter", "diameter",
         "areparallel", "areperpendicular", "arecollinear", "areconcyclic",
-        "areconcurrent", "arecongruent", "areequal"
+        "areconcurrent", "arecongruent", "areequal",
+        // 162包 GGB 对齐第四批（防劫持 + 嵌套实参实化）
+        "primefactors", "divisors", "divisorssum", "division", "div",
+        "frombase", "tobase", "isfactored", "nextprime", "previousprime",
+        "indexof", "removeundefined", "randomelement",
+        "tiedrank", "ordinalrank",
+        "shear", "stretch", "binomialcoefficient", "iterationlist"
     };
     std::string low;
     low.reserve(n.size());

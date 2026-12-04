@@ -7647,6 +7647,588 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         made = std::move(b);
         return true;
     }
+    // 162包 GGB对齐第四批：数论族（上游 AlgoPrimeFactors/AlgoDivisors(Sum)/
+    // AlgoDivision/AlgoFromBase/AlgoToBase/AlgoDiv/AlgoIsFactored 口径）。
+    // PrimeFactors：试除分解（n=1 空列表；n<2 或超整数范围未定义）
+    if (cmdLower == "primefactors" && a.size() == 1) {
+        double v0 = 0;
+        if (!numArg(a[0], v0)) { lastError = "PrimeFactors 参数不是数: " + a[0]; made = nullptr; return true; }
+        long long n = (long long)llround(v0);
+        if (n == 1) {
+            auto out = std::make_unique<GeoList>();
+            out->cmdName = "PrimeFactors";
+            out->cmdArgs = a;
+            made = std::move(out);
+            return true;
+        }
+        if (n < 2 || n > 9007199254740991LL) {
+            lastError = "PrimeFactors 参数须为 ≥2 的整数";
+            made = nullptr;
+            return true;
+        }
+        auto out = std::make_unique<GeoList>();
+        out->cmdName = "PrimeFactors";
+        out->cmdArgs = a;
+        for (long long i = 2; i <= n / i; ++i) {
+            while (n % i == 0) {
+                out->values.push_back((double)i);
+                n /= i;
+            }
+        }
+        if (n > 1) out->values.push_back((double)n);
+        made = std::move(out);
+        return true;
+    }
+    // Divisors(n) 计约数个数 / DivisorsSum(n) 约数和（上游 AlgoDivisorsSum：
+    // 输入 PrimeFactors 列表，(prime, exp) 对，sum 口径 Π(p^(e+1)−1)/(p−1)，
+    // count 口径 Π(e+1)）
+    if ((cmdLower == "divisors" || cmdLower == "divisorssum")
+        && a.size() == 1) {
+        double v0 = 0;
+        if (!numArg(a[0], v0)) { lastError = "参数不是数: " + a[0]; made = nullptr; return true; }
+        if (fabs(v0 - round(v0)) > 1e-9 || v0 < 2) {
+            lastError = "Divisors 参数须为 ≥2 的整数";
+            made = nullptr;
+            return true;
+        }
+        long long n = (long long)llround(v0);
+        // 试除分解（同 PrimeFactors 内联）
+        std::vector<std::pair<long long, int>> fac;
+        long long m = n;
+        for (long long i = 2; i <= m / i; ++i) {
+            while (m % i == 0) {
+                if (!fac.empty() && fac.back().first == i) ++fac.back().second;
+                else fac.push_back({i, 1});
+                m /= i;
+            }
+        }
+        if (m > 1) fac.push_back({m, 1});
+        long long res = 1;
+        for (const auto &pr : fac) {
+            if (cmdLower == "divisorssum") {
+                long long p = pr.first, e = pr.second;
+                long long term = 1;
+                for (int k = 0; k <= e; ++k) term *= p;
+                res *= (term - 1) / (p - 1);
+            } else {
+                res *= (pr.second + 1);
+            }
+        }
+        auto num = std::make_unique<GeoNumeric>();
+        num->isFree = false;
+        num->value = (double)res;
+        num->cmdName = cmdLower == "divisorssum" ? "DivisorsSum" : "Divisors";
+        num->cmdArgs = a;
+        made = std::move(num);
+        return true;
+    }
+    // Division(a, b) → 商列表 {商, 余数}（上游 AlgoDivision：mod 非负
+    // 余数 num=(a−mod)/b；上游双输出 = 列表口径）/ Div(a,b) 整数除（上游
+    // AlgoDiv：整除取整、否则朝零截断口径 floor(正)/ceil(负)）
+    if (cmdLower == "division" && a.size() == 2) {
+        double va = 0, vb = 0;
+        if (!numArg(a[0], va) || !numArg(a[1], vb)) {
+            lastError = "Division 参数须为两个数";
+            made = nullptr;
+            return true;
+        }
+        if (fabs(va) > 9.007199254740991e15 || fabs(vb) > 9.007199254740991e15) {
+            lastError = "Division 参数超出整数范围";
+            made = nullptr;
+            return true;
+        }
+        if (vb == 0) { lastError = "Division 除数为零"; made = nullptr; return true; }
+        double m = fmod(va, fabs(vb));
+        if (m < 0) m += fabs(vb);
+        double q = (va - m) / vb;
+        auto out = std::make_unique<GeoList>();
+        out->values = { (double)llround(q), m };
+        out->cmdName = "Division";
+        out->cmdArgs = a;
+        made = std::move(out);
+        return true;
+    }
+    if (cmdLower == "div" && a.size() == 2) {
+        double va = 0, vb = 0;
+        if (!numArg(a[0], va) || !numArg(a[1], vb)) {
+            lastError = "Div 参数须为两个数";
+            made = nullptr;
+            return true;
+        }
+        if (fabs(va) > 9.007199254740991e15 || fabs(vb) > 9.007199254740991e15) {
+            lastError = "Div 参数超出整数范围";
+            made = nullptr;
+            return true;
+        }
+        if (vb == 0) { lastError = "Div 除数为零"; made = nullptr; return true; }
+        const double fraction = va / vb;
+        const double integer = llround(fraction);
+        double r;
+        if (fabs(fraction - integer) < 1e-9) {
+            r = integer;
+        } else if (vb > 0) {
+            r = floor(fraction);
+        } else {
+            r = ceil(fraction);
+        }
+        auto num = std::make_unique<GeoNumeric>();
+        num->isFree = false;
+        num->value = r;
+        num->cmdName = "Div";
+        num->cmdArgs = a;
+        made = std::move(num);
+        return true;
+    }
+    // FromBase(s, b)：字符串按 b 进制（2-36）解析为数值（上游 AlgoFromBase：
+    // 整数部分 Σdigit·b^i，小数部分降幂；非法字符/超范围未定义）
+    if (cmdLower == "frombase" && a.size() == 2) {
+        std::string in = a[0];
+        double vb = 0;
+        if (!numArg(a[1], vb)) { lastError = "FromBase 底数不是数: " + a[1]; made = nullptr; return true; }
+        const int b = (int)llround(vb);
+        if (b < 2 || b > 36) { lastError = "FromBase 底数须在 2-36"; made = nullptr; return true; }
+        // 去引号（Text 口径输入兼容）
+        std::string s = in;
+        if (s.size() >= 2 && s.front() == '"' && s.back() == '"') {
+            s = s.substr(1, s.size() - 2);
+        }
+        double val = 0;
+        size_t pos = s.find('.');
+        std::string intPart = (pos == std::string::npos) ? s : s.substr(0, pos);
+        std::string fracPart = (pos == std::string::npos) ? "" : s.substr(pos + 1);
+        for (char ch : intPart) {
+            int d = tolower((unsigned char)ch) - '0';
+            if (d > 9) d -= 0x30 - 9;
+            if (d < 0 || d >= b) { lastError = "FromBase 数字字符在底数范围内非法: " + std::string(1, ch); made = nullptr; return true; }
+            val = val * b + d;
+        }
+        double power = 1;
+        for (char ch : fracPart) {
+            int d = tolower((unsigned char)ch) - '0';
+            if (d > 9) d -= 0x30 - 9;
+            if (d < 0 || d >= b) { lastError = "FromBase 小数数字字符在底数范围内非法: " + std::string(1, ch); made = nullptr; return true; }
+            power /= b;
+            val += power * d;
+        }
+        auto num = std::make_unique<GeoNumeric>();
+        num->isFree = false;
+        num->value = val;
+        num->cmdName = "FromBase";
+        num->cmdArgs = a;
+        made = std::move(num);
+        return true;
+    }
+    // ToBase(n, b)：数值按 b 进制（2-36）转大写字符串文本（上游 AlgoToBase：
+    // BigInteger toString(b) 大写 + 小数 6 位）
+    if (cmdLower == "tobase" && a.size() == 2) {
+        double vn = 0, vb = 0;
+        if (!numArg(a[0], vn) || !numArg(a[1], vb)) { lastError = "ToBase 参数须为两个数"; made = nullptr; return true; }
+        const int b = (int)llround(vb);
+        if (b < 2 || b > 36) { lastError = "ToBase 底数须在 2-36"; made = nullptr; return true; }
+        auto toDigits = [](long long v, int base) -> std::string {
+            if (v == 0) return "0";
+            static const char *kDigits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+            std::string out;
+            while (v > 0) { out.insert(out.begin(), kDigits[v % base]); v /= base; }
+            return out;
+        };
+        const long long ip = (long long)llround(vn);
+        std::string intPart = toDigits(ip < 0 ? -ip : ip, b);
+        if (ip < 0) intPart.insert(intPart.begin(), '-');
+        std::string out = intPart;
+        const double frac = vn - floor(vn);
+        if (fabs(frac) > 1e-9 && fabs(frac - 1.0) > 1e-9) {
+            out += '.';
+            double x = frac;
+            for (int i = 0; i < 6 && x > 1e-12; ++i) {
+                x *= b;
+                const int d = (int)llround(x);
+                x -= d;
+                static const char *kDigits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+                out += kDigits[d];
+            }
+        }
+        auto tx = std::make_unique<GeoText>();
+        tx->text = out;
+        tx->cmdName = "ToBase";
+        tx->cmdArgs = a;
+        made = std::move(tx);
+        return true;
+    }
+    // IsFactored(expr)：表达式已因式分解形态（上游 AlgoIsFactored：数值恒
+    // true；多项式度数 ≤5 且结构为乘积形才 true——我方 CAS 因子分解面
+    // 有限，按数值/已因式乘积式口径）
+    if (cmdLower == "isfactored" && a.size() == 1) {
+        auto in = lookup(a[0]);
+        if (!in) { lastError = "IsFactored 参数须为对象"; made = nullptr; return true; }
+        auto b = std::make_unique<GeoBoolean>();
+        b->isFree = false;
+        // 上游 AlgoIsFactored：数值对象恒 true；多项式须度数 ≤5 且结构
+        // 为乘积形——我方 CAS 因子分解面有限，按数值口径 + 解析失败 false
+        if (in->type() == GeoType::Numeric) {
+            b->value = 1.0;
+        } else {
+            Expr ex;
+            std::string err;
+            b->value = ex.parse(a[0], err) ? 1.0 : 0.0;
+        }
+        b->cmdName = "IsFactored";
+        b->cmdArgs = a;
+        if (in) b->inputs.push_back(in);
+        b->update();
+        made = std::move(b);
+        return true;
+    }
+    // NextPrime(n) / PreviousPrime(n)（上游 CAS 口径；host 侧试除实现，
+    // n ≤ 2^53 整数）
+    if (cmdLower == "nextprime" && a.size() == 1) {
+        double v0 = 0;
+        if (!numArg(a[0], v0)) { lastError = "NextPrime 参数不是数: " + a[0]; made = nullptr; return true; }
+        if (fabs(v0 - round(v0)) > 1e-6 || v0 > 9007199254740991.0) {
+            lastError = "NextPrime 参数须为整数";
+            made = nullptr;
+            return true;
+        }
+        long long n = (long long)llround(v0);
+        auto isPrime = [](long long x) {
+            if (x < 2) return false;
+            if (x < 4) return true;
+            if (x % 2 == 0) return false;
+            for (long long i = 3; i <= x / i; i += 2) {
+                if (x % i == 0) return false;
+            }
+            return true;
+        };
+        long long cand = n + 1;
+        if (cand < 2) cand = 2;
+        while (!isPrime(cand)) ++cand;
+        auto num = std::make_unique<GeoNumeric>();
+        num->isFree = false;
+        num->value = (double)cand;
+        num->cmdName = "NextPrime";
+        num->cmdArgs = a;
+        made = std::move(num);
+        return true;
+    }
+    if (cmdLower == "previousprime" && a.size() == 1) {
+        double v0 = 0;
+        if (!numArg(a[0], v0)) { lastError = "PreviousPrime 参数不是数: " + a[0]; made = nullptr; return true; }
+        if (fabs(v0 - round(v0)) > 1e-6 || v0 > 9007199254740991.0) {
+            lastError = "PreviousPrime 参数须为整数";
+            made = nullptr;
+            return true;
+        }
+        long long n = (long long)llround(v0);
+        auto isPrime = [](long long x) {
+            if (x < 2) return false;
+            if (x < 4) return true;
+            if (x % 2 == 0) return false;
+            for (long long i = 3; i <= x / i; i += 2) {
+                if (x % i == 0) return false;
+            }
+            return true;
+        };
+        long long cand = n - 1;
+        if (cand < 2) cand = 1;   // 上游 <2 未定义 → 0 值口径取 1 之下无素数
+        while (cand >= 2 && !isPrime(cand)) --cand;
+        auto num = std::make_unique<GeoNumeric>();
+        num->isFree = false;
+        num->value = (double)(cand >= 2 ? cand : NAN);
+        num->cmdName = "PreviousPrime";
+        num->cmdArgs = a;
+        made = std::move(num);
+        return true;
+    }
+    // 162包 GGB对齐第四批：列表族（上游 AlgoIndexOf/AlgoRemoveUndefined/
+    // AlgoRandomElement/AlgoTiedRank/AlgoOrdinalRank 口径）。
+    // IndexOf(needle, list[, start])：1 起索引，文本子串同口径
+    if (cmdLower == "indexof" && (a.size() == 2 || a.size() == 3)) {
+        bool litN = false, litH = false;
+        GeoList *H = listArg(a[1], litH);
+        if (!H || H->isPointList()) {
+            lastError = "IndexOf 需要数值列表（文本子串口径另支）";
+            made = nullptr;
+            return true;
+        }
+        double startAt = 0;
+        if (a.size() == 3) {
+            if (!numArg(a[2], startAt) || startAt < 1) {
+                lastError = "IndexOf 起始索引须为 ≥1 的数";
+                made = nullptr;
+                return true;
+            }
+        }
+        auto out = std::make_unique<GeoNumeric>();
+        out->isFree = false;
+        const std::vector<double> &vals = litH ? std::vector<double>() : H->values;
+        // 字面量 needle 快照进闭包（litLists 临时随输入销毁）
+        double needleLit = 0;
+        bool needleLitOk = numArg(a[0], needleLit);
+        GeoList *needleLive = nullptr;
+        if (!needleLitOk) {
+            needleLive = dynamic_cast<GeoList *>(lookup(a[0]));
+            if (!needleLive || needleLive->isPointList()) {
+                lastError = "IndexOf 查找元素须为数值或列表";
+                made = nullptr;
+                return true;
+            }
+        }
+        const std::vector<double> haySnap = H->values;
+        out->calc = [H, litH, haySnap, needleLive, needleLit, startAt]() -> double {
+            const std::vector<double> &hay = litH ? haySnap : H->values;
+            const std::vector<double> &needles = needleLive ? needleLive->values
+                : std::vector<double>{ needleLit };
+            const long long from = llround(startAt) - 1;   // 0 起（防 size_t 下溢）
+            if (from < 0) return NAN;
+            for (double v : needles) {
+                for (long long i = from; i < (long long)hay.size(); ++i) {
+                    if (hay[(size_t)i] == v) return (double)(i + 1);
+                }
+            }
+            return NAN;   // 未找到（上游 setUndefined 口径）
+        };
+        out->cmdName = "IndexOf";
+        out->cmdArgs = a;
+        if (!litH) out->inputs.push_back(H);
+        if (needleLive) out->inputs.push_back(needleLive);
+        out->update();
+        made = std::move(out);
+        return true;
+    }
+    // RemoveUndefined(list)：过滤未定义元素（数值 NaN/列表未定义口径）
+    if (cmdLower == "removeundefined" && a.size() == 1) {
+        bool lit = false;
+        GeoList *L = listArg(a[0], lit);
+        if (!L) { made = nullptr; return true; }
+        auto out = std::make_unique<GeoList>();
+        out->cmdName = "RemoveUndefined";
+        out->cmdArgs = a;
+        const std::vector<double> snap = L->values;
+        out->calc = [L, lit, snap](GeoList *g) {
+            g->values.clear();
+            const std::vector<double> &vals = lit ? snap : L->values;
+            for (double v : vals) {
+                if (std::isfinite(v)) g->values.push_back(v);
+            }
+        };
+        if (!lit) out->inputs.push_back(L);
+        out->update();
+        made = std::move(out);
+        return true;
+    }
+    // RandomElement(list)：随机取一个元素（内核 rng 固定序列口径）
+    if (cmdLower == "randomelement" && a.size() == 1) {
+        bool lit = false;
+        GeoList *L = listArg(a[0], lit);
+        if (!L || L->values.empty()) {
+            lastError = "RandomElement 需要非空列表";
+            made = nullptr;
+            return true;
+        }
+        auto out = std::make_unique<GeoNumeric>();
+        out->isFree = false;
+        const std::vector<double> snap = L->values;
+        out->calc = [this, L, lit, snap]() -> double {
+            const std::vector<double> &vals = lit ? snap : L->values;
+            if (vals.empty()) return NAN;
+            std::uniform_int_distribution<size_t> uid(0, vals.size() - 1);
+            return vals[uid(rng_)];
+        };
+        out->cmdName = "RandomElement";
+        out->cmdArgs = a;
+        if (!lit) out->inputs.push_back(L);
+        out->update();
+        made = std::move(out);
+        return true;
+    }
+    // TiedRank / OrdinalRank（上游 statistics NaturalRanking 口径：
+    // TiedRank 同值平均秩；OrdinalRank 同值按出现序递增）
+    if (cmdLower == "tiedrank" || cmdLower == "ordinalrank") {
+        bool lit = false;
+        GeoList *L = listArg(a[0], lit);
+        if (!L || L->isPointList() || L->values.empty()) {
+            lastError = "Rank 需要非空数值列表";
+            made = nullptr;
+            return true;
+        }
+        const bool tied = (cmdLower == "tiedrank");
+        auto out = std::make_unique<GeoList>();
+        out->cmdName = cmdLower == "tiedrank" ? "TiedRank" : "OrdinalRank";
+        out->cmdArgs = { a[0] };
+        const std::vector<double> snap = L->values;
+        out->calc = [L, lit, snap, tied](GeoList *g) {
+            g->values.clear();
+            const std::vector<double> &vals = lit ? snap : L->values;
+            const size_t n = vals.size();
+            std::vector<size_t> order(n);
+            for (size_t i = 0; i < n; ++i) order[i] = i;
+            auto lessVal = [&](size_t x, size_t y) {
+                return vals[x] < vals[y];
+            };
+            std::sort(order.begin(), order.end(), lessVal);
+            g->values.resize(n);
+            if (tied) {
+                // 平均秩：同值组秩 = 组首索引+…+组尾索引 平均
+                size_t i = 0;
+                while (i < n) {
+                    size_t j = i;
+                    while (j + 1 < n && vals[order[j + 1]] == vals[order[i]]) ++j;
+                    double avg = 0;
+                    for (size_t k = i; k <= j; ++k) avg += (double)(k + 1);
+                    avg /= (double)(j - i + 1);
+                    for (size_t k = i; k <= j; ++k) g->values[order[k]] = avg;
+                    i = j + 1;
+                }
+            } else {
+                for (size_t k = 0; k < n; ++k) g->values[order[k]] = (double)(k + 1);
+            }
+        };
+        if (!lit) out->inputs.push_back(L);
+        out->update();
+        made = std::move(out);
+        return true;
+    }
+    // 162包 GGB对齐第四批：变换族（上游 AlgoShearOrStretch 口径）。
+    // Shear(obj, line, n) / Stretch(obj, line, n)：绕直线（过原点方向
+    // (c,s)）剪切/伸缩——点 p' = Q + M(p−Q)（Q 线上任一点，M 上游
+    // matrixTransform 口径）；线按两点变换重定。对象 = 点/线/数值列表。
+    if ((cmdLower == "shear" || cmdLower == "stretch") && a.size() == 3) {
+        GeoElement *obj = lookup(a[0]);
+        GeoLine *ln = dynamic_cast<GeoLine *>(lookup(a[1]));
+        double nv = 0;
+        if (!obj || !ln || !numArg(a[2], nv)) {
+            lastError = "Shear/Stretch 需要对象、直线与数";
+            made = nullptr;
+            return true;
+        }
+        const bool shear = (cmdLower == "shear");
+        const double nl = sqrt(ln->a * ln->a + ln->b * ln->b);
+        if (!(nl > 1e-12)) { lastError = "Shear/Stretch 直线方向为零"; made = nullptr; return true; }
+        const double sc = -ln->a / nl, cc = ln->b / nl;   // 上游 s=-x/n c=y/n
+        const double qx = fabs(ln->a) > fabs(ln->b) ? -ln->c / ln->a : 0;
+        const double qy = fabs(ln->a) > fabs(ln->b) ? 0 : ln->c / ln->b;
+        auto apply = [sc, cc, nv, shear, qx, qy](double px, double py,
+                                                double &ox, double &oy) {
+            const double dx = px - qx, dy = py - qy;
+            double mx, my;
+            if (shear) {
+                mx = (1 - sc * cc * nv) * dx + cc * cc * nv * dy;
+                my = -sc * sc * nv * dx + (1 + sc * cc * nv) * dy;
+            } else {
+                mx = (cc * cc + sc * sc * nv) * dx + sc * cc * (1 - nv) * dy;
+                my = sc * cc * (1 - nv) * dx + (sc * sc + cc * cc * nv) * dy;
+            }
+            ox = mx + qx;
+            oy = my + qy;
+        };
+        if (obj->type() == GeoType::Point) {
+            auto p = std::make_unique<GeoPoint>();
+            GeoPoint *src = static_cast<GeoPoint *>(obj);
+            p->calc = [src, apply](GeoPoint *q) { apply(src->x, src->y, q->x, q->y); };
+            p->cmdName = cmdLower;
+            p->cmdArgs = a;
+            p->inputs.push_back(src);
+            p->update();
+            made = std::move(p);
+            return true;
+        }
+        if (obj->type() == GeoType::Line) {
+            auto l = std::make_unique<GeoLine>();
+            GeoLine *src = static_cast<GeoLine *>(obj);
+            l->calc = [src, apply](GeoLine *g) {
+                double x1, y1, x2, y2;
+                if (fabs(src->b) > 1e-15) {
+                    x1 = 0; y1 = src->c / src->b;
+                    x2 = 1; y2 = (src->c - src->a) / src->b;
+                } else {
+                    x1 = x2 = src->c / src->a;
+                    y1 = 0; y2 = 1;
+                }
+                double ox1, oy1, ox2, oy2;
+                apply(x1, y1, ox1, oy1);
+                apply(x2, y2, ox2, oy2);
+                g->a = oy1 - oy2;
+                g->b = ox2 - ox1;
+                g->c = g->a * ox1 + g->b * oy1;
+            };
+            l->cmdName = cmdLower;
+            l->cmdArgs = a;
+            l->inputs.push_back(src);
+            l->inputs.push_back(ln);
+            l->update();
+            made = std::move(l);
+            return true;
+        }
+        lastError = "Shear/Stretch 暂支持点与直线";
+        made = nullptr;
+        return true;
+    }
+    // BinomialCoefficient(n, k)（上游通用数值表口径：n!/(k!(n−k)!)，
+    // 整数组合数；非整数/越界未定义）
+    if (cmdLower == "binomialcoefficient" && a.size() == 2) {
+        double vn = 0, vk = 0;
+        if (!numArg(a[0], vn) || !numArg(a[1], vk)) {
+            lastError = "BinomialCoefficient 参数须为两个数";
+            made = nullptr;
+            return true;
+        }
+        if (fabs(vn - round(vn)) > 1e-9 || fabs(vk - round(vk)) > 1e-9
+            || vn < 0 || vk < 0 || vk > vn) {
+            lastError = "BinomialCoefficient 须为 0≤k≤n 整数";
+            made = nullptr;
+            return true;
+        }
+        long long n = (long long)llround(vn), k = (long long)llround(vk);
+        long long num = 1;
+        for (long long i = 0; i < k; ++i) num = num * (n - i) / (i + 1);
+        auto numOut = std::make_unique<GeoNumeric>();
+        numOut->isFree = false;
+        numOut->value = (double)num;
+        numOut->cmdName = "BinomialCoefficient";
+        numOut->cmdArgs = a;
+        made = std::move(numOut);
+        return true;
+    }
+    // IterationList(expr, var, init, n)（上游 AlgoIterationList SIMPLE 口径：
+    // x₀=init，x_{k+1}=f(x_k)，n 步 → {x₀,…,x_n}）
+    if (cmdLower == "iterationlist" && a.size() == 4) {
+        std::string exprS = a[0];
+        std::string varName = a[1];
+        double init = 0, nIt = 0;
+        if (!numArg(a[2], init) || !numArg(a[3], nIt)) {
+            lastError = "IterationList 初值/步数不是数";
+            made = nullptr;
+            return true;
+        }
+        if (nIt < 0 || nIt > 100000 || fabs(nIt - round(nIt)) > 1e-9) {
+            lastError = "IterationList 步数须为 0-100000 的整数";
+            made = nullptr;
+            return true;
+        }
+        long long steps = (long long)llround(nIt);
+        Expr fx;
+        std::string err;
+        if (!fx.parse(exprS, err) || !fx.containsX()) {
+            lastError = "IterationList 表达式须含变量: " + exprS;
+            made = nullptr;
+            return true;
+        }
+        auto out = std::make_unique<GeoList>();
+        out->cmdName = "IterationList";
+        out->cmdArgs = a;
+        out->calc = [fx, init, steps](GeoList *g) {
+            g->values.clear();
+            double x = init;
+            g->values.push_back(x);
+            for (long long i = 0; i < steps; ++i) {
+                x = fx.eval(x);
+                g->values.push_back(x);
+            }
+        };
+        out->update();
+        made = std::move(out);
+        return true;
+    }
     // 1.2.0.3 Asymptote(h[, n])：双曲线两渐近线（方向 sgn·a·û + b·v̂ 过中心，
     // sgn=±1；法向 = ⊥方向）。未命名 → 两线多输出（Intersect 口径，第二条
     // cmdIndex=1 重放带序号）；命名 → 第一条；带序号 n → 第 n 条。非双曲线/
