@@ -885,8 +885,8 @@ export struct CanvasView {
           }
           break;
         case 'a':
-          // 圆弧（角度对象）：cx,cy,r,start,end
-          if (nums.length >= 6) {
+          // 圆弧（角度对象 / 158包 扇形·弧·半圆）：cx,cy,r,start,end = 5 值
+          if (nums.length >= 5) {
             this.ctx.beginPath();
             this.ctx.strokeStyle = color;
             this.ctx.lineWidth = lw;
