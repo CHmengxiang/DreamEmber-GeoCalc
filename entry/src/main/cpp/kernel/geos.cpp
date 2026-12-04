@@ -320,6 +320,128 @@ std::string GeoCircle::definitionText() const
 
 // ---- GeoConic2（1.2.0.2）----
 
+// 160包 GGB对齐第四批：一般二次系数分类（上游 GeoConicND.classifyConic 口径，
+// matrix 序 [A0 A1 A2 A3 A4 A5]，A3/A4/A5 为半系数）。detS=A0·A1−A3²；
+// detS≈0 → 抛物线支（λ/特征向量/c → 顶点/p），否则中心支（特征值/中心/β →
+// 椭圆·双曲线·空·退化）。分类结果填 ctype 与渲染/属性族共用缓存
+//（cx,cy,ux,vx,a,b,e,linEcc,p）；退化/空集 ok=false
+void GeoConic2::classifyFromMatrix(const double m[6])
+{
+    const double A0 = m[0], A1 = m[1], A2 = m[2];
+    const double A3 = m[3], A4 = m[4], A5 = m[5];
+    kind = 0;
+    ctype = -1;
+    ok = false;
+    cx = cy = ux = uy = vx = vy = 0;
+    a = b = e = linEcc = p = 0;
+    const double zeroScale = 1e-12 * (fabs(A0) + fabs(A1) + fabs(A3) + 1.0);
+    auto isZero = [zeroScale](double v) { return fabs(v) < zeroScale; };
+    const double detS = A0 * A1 - A3 * A3;
+    if (fabs(detS) < 1e-12 * (fabs(A0 * A1) + fabs(A3 * A3) + 1.0)) {
+        // ---- 抛物线支（上游 classifyParabolicConic）----
+        double lambda, ex, ey, cX, cY;
+        if (isZero(A3)) {
+            if (isZero(A0)) {
+                if (isZero(A1)) { ctype = 4; return; }   // S 全零：空/二线（上游 handleSzero 简化）
+                lambda = A1;
+                ex = 1; ey = 0;
+                cX = A4; cY = A5;
+            } else {
+                lambda = A0;
+                ex = 0; ey = 1;
+                cX = A5; cY = -A4;
+            }
+        } else {
+            lambda = A0 + A1;   // spurS
+            const double len = sqrt(A3 * A3 + A0 * A0);
+            ex = A3 / len;
+            ey = -A0 / len;
+            cX = A4 * ex + A5 * ey;
+            cY = A5 * ex - A4 * ey;
+        }
+        if (fabs(cX) < 1e-12 * (fabs(cX) + fabs(cY) + fabs(A2 / (fabs(lambda) + 1e-300)) + 1.0)) {
+            ctype = 4; return;   // 退化（上游 doubleLine/parallelLines/empty 简化）
+        }
+        // 抛物线：顶点 b、p=-c.x/λ、特征向量方向
+        const double t2 = cY / lambda;
+        const double t1 = (cY * t2 - A2) / (2 * cX);
+        cx = ey * t2 + ex * t1;
+        cy = ey * t1 - ex * t2;
+        double px = -cX / lambda;
+        if (px < 0) { ex = -ex; ey = -ey; px = -px; }
+        p = px;
+        ux = ex; uy = ey;
+        vx = -uy; vy = ux;
+        linEcc = p / 2;
+        e = 1;
+        kind = 2;
+        ctype = 2;
+        ok = true;
+        return;
+    }
+    // ---- 中心支（上游 classifyMidpointConic）----
+    double l0, l1, evx, evy;
+    if (isZero(A3)) {
+        l0 = A0; l1 = A1;
+        evx = 1; evy = 0;
+    } else {
+        const double spurS = A0 + A1;
+        const double disc = sqrt(std::max(0.0, spurS * spurS - 4 * detS));
+        l0 = (spurS - disc) / 2;
+        l1 = (spurS + disc) / 2;
+        evx = -A3;
+        evy = A0 - l0;
+    }
+    const double n0 = sqrt(evx * evx + evy * evy);
+    if (n0 > 1e-300) { evx /= n0; evy /= n0; }
+    cx = (A3 * A5 - A1 * A4) / detS;
+    cy = (A3 * A4 - A0 * A5) / detS;
+    const double beta = A4 * cx + A5 * cy + A2;
+    if (fabs(beta) < 1e-12 * (fabs(beta) + fabs(A2) + 1.0)) {
+        ctype = 4; return;   // 退化：点/相交线（上游 singlePoint/intersectingLines 简化）
+    }
+    double mu0 = -l0 / beta, mu1 = -l1 / beta;
+    if (detS < 0) {
+        // 双曲线：mu0<0 交换（上游 hyperbola）
+        if (mu0 < 0) {
+            std::swap(mu0, mu1);
+            std::swap(evx, evy);
+            evy = -evy;   // 特征向量旋转 90°（上游同款）
+        }
+        a = sqrt(1.0 / mu0);
+        b = sqrt(-1.0 / mu1);
+        e = sqrt(a * a + b * b) / a;
+        linEcc = sqrt(a * a + b * b);
+        kind = 1;
+        ctype = 1;
+    } else {
+        // 椭圆/圆/空（上游 ellipse/empty）
+        if (mu0 > 0 && mu1 > 0) {
+            if (fabs(mu0 / mu1 - 1.0) < 1e-9) {
+                a = b = sqrt(1.0 / mu0);
+                e = 0; linEcc = 0;
+            } else {
+                if (mu0 > mu1) {   // 上游：mu0>mu1 交换让 mu0≤mu1（长轴=小 mu）
+                    std::swap(mu0, mu1);
+                    std::swap(evx, evy);
+                    evy = -evy;
+                }
+                a = sqrt(1.0 / mu0);
+                b = sqrt(1.0 / mu1);
+                e = sqrt(a * a - b * b) / a;
+                linEcc = sqrt(a * a - b * b);
+            }
+            kind = 0;
+            ctype = 0;
+        } else {
+            ctype = 3; return;   // 空集（上游 empty）
+        }
+    }
+    ux = evx; uy = evy;
+    vx = -uy; vy = ux;
+    ok = true;
+}
+
 std::string GeoConic2::valueText() const
 {
     if (!ok) return "undefined";

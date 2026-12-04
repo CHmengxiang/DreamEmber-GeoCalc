@@ -2414,6 +2414,23 @@ bool Kernel::inputImpl(const std::string &srcRaw)
         }
     }
 
+    // 1.5a) 160包 GGB对齐第四批：布尔对象——自由布尔字面量赋值
+    //（b=true / b=false，上游 GeoBoolean 口径）落独立布尔对象；复合布尔
+    // 表达式（b=a>2、b=x>1&&y<3）仍走下方数值 boolLike 路径（回归口径
+    // probe_1072 F36/F42 钉死不动）
+    if (!made && hasAssign && !name.empty()) {
+        std::string bs = rhs;
+        for (char &c : bs) c = (char)tolower((unsigned char)c);
+        bool blit = false, bval = false;
+        if (bs == "true") { blit = true; bval = true; }
+        else if (bs == "false") { blit = true; bval = false; }
+        if (blit) {
+            auto b = std::make_unique<GeoBoolean>();
+            b->value = bval ? 1.0 : 0.0;
+            made = std::move(b);
+        }
+    }
+
     // 1.5) 列表：{...} 或 L={...}（N6 批次③；元素为不含 x 的数值表达式）。
     // 1.0.6.1：{{...},{...}} 嵌套形式按矩阵解析（GGB 矩阵 = 列表的列表，
     // 行主序扁平进 values，isMatrix/mrows/mcols 落位；行错位即拒）。
@@ -4910,6 +4927,7 @@ std::string MacroTypeName(GeoType t)
     case GeoType::Sector: return "sector";
     case GeoType::Spline: return "spline";
     case GeoType::BezierCurve: return "beziercurve";
+    case GeoType::Boolean: return "boolean";
     default: return "other";
     }
 }
@@ -16910,6 +16928,7 @@ void Kernel::algebraRows(std::vector<AlgebraRow> &out) const
         case GeoType::Sector: r.type = "sector"; break;   // 158包 GGB对齐
         case GeoType::Spline: r.type = "spline"; break;   // 159包 GGB对齐第三批
         case GeoType::BezierCurve: r.type = "beziercurve"; break;
+        case GeoType::Boolean: r.type = "boolean"; break;   // 160包 GGB对齐第四批
         case GeoType::Curve3: r.type = "curve3"; break;   // 1.2.0.6
         case GeoType::Conic3: r.type = "conic"; break;
         case GeoType::Cone: r.type = "cone"; break;
@@ -19013,6 +19032,7 @@ std::string Kernel::propsOf(const std::string &label) const
     case GeoType::Text: ty = "text"; break;
     case GeoType::Angle: ty = "angle"; break;
     case GeoType::Numeric: ty = "numeric"; break;
+    case GeoType::Boolean: ty = "boolean"; break;   // 160包 GGB对齐第四批
     // 1.0.8.1 三维对象属性快照（样式条显隐/颜色可调）
     case GeoType::Surface: ty = "surface"; break;
     case GeoType::Sphere: ty = "sphere"; break;
@@ -26287,6 +26307,15 @@ std::string Kernel::getXml() const
             o += "<startPoint number=\"2\" x=\"" + NumA(x0) + "\" y=\""
                + NumA(yb + im->h) + "\" z=\"1\"/>\n";
             o += "</element>\n";
+            break;
+        }
+        case GeoType::Boolean: {
+            // 160包 GGB对齐第四批：布尔对象按官方 element 写（读侧
+            // type="boolean" 分支落字面量重放，重建同型对象）
+            GeoBoolean *b = static_cast<GeoBoolean *>(g);
+            AppendElementHead(o, *b, "boolean");
+            o += "<value val=\"" + std::string(b->value != 0.0 ? "true" : "false")
+               + "\"/>\n</element>\n";
             break;
         }
         case GeoType::Numeric: {

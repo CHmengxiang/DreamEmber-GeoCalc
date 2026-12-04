@@ -13,7 +13,7 @@ namespace dreamember {
 
 enum class GeoType { Point, Segment, Line, Ray, Vector, Circle, Conic2, Polygon, Function, Numeric, Angle, List, Text,
                      Surface, Sphere, Cylinder, Line3, Plane, Circle3, Conic3, Cone, Solid, Curve3, Locus, Image,
-                     Sector, Spline, BezierCurve };
+                     Sector, Spline, BezierCurve, Boolean };
 
 struct GeoColor {
     int r = 0, g = 0, b = 0;
@@ -287,12 +287,25 @@ public:
     double a = 0, b = 0;             // 半轴（双曲线 b²=c²−a²）；抛物线 a 未用
     double p = 0;                    // 抛物线焦准距（焦点到顶点 = 到准线一半）
     double e = 0;                    // 离心率 c/a（抛物线恒 1）
+    double linEcc = 0;               // 1.5.8 线性离心率（焦点到中心；抛物线=p/2）
+    // ---- 160包 GGB对齐第四批：一般二次系数底座（上游 GeoConic matrix 口径）----
+    // genMode 0=焦点定义式（Ellipse/Hyperbola/Parabola 命令旧口径）；
+    //         1=一般系数（Conic 命令：ax²+bxy+cy²+dx+ey=f）
+    // q[6] 上游 matrix 序：[A0(x²) A1(y²) A2(常数) A3(xy/2) A4(x/2) A5(y/2)]
+    // 方程 A0x²+2A3xy+A1y²+2A4x+2A5y+A2=0；显示口径 a=q0,b=q1,c=q3·2,d=q4·2,e=q5·2,f=−q2
+    int genMode = 0;
+    double q[6] = {0, 0, 0, 0, 0, 0};
+    int ctype = -1;                  // classify 结果：0=椭圆(含圆) 1=双曲线
+                                    // 2=抛物线 3=空集 4=退化（点/二线）
     double fx1() const { return fImage ? if1x : (f1 ? f1->x : 0); }
     double fy1() const { return fImage ? if1y : (f1 ? f1->y : 0); }
     double fx2() const { return fImage ? if2x : (f2 ? f2->x : 0); }
     double fy2() const { return fImage ? if2y : (f2 ? f2->y : 0); }
     bool defined() const { return ok; }
     void update() override { if (calc) calc(this); }
+    // 160包：一般系数 → 上游 classifyConic 口径分类并填中心/主轴/半轴/
+    // 离心率/焦准距（渲染与属性族共用）；退化/空集 ok=false
+    void classifyFromMatrix(const double m[6]);
     std::string valueText() const override;
     std::string definitionText() const override;
 };
@@ -407,6 +420,20 @@ public:
         if (!calc && !cmd.empty()) return label + " = " + cmd;
         return cmd.empty() ? FormatNum(value) : label + " = " + cmd;
     }
+};
+
+// 160包 GGB对齐第四批：布尔对象（上游 GeoBoolean 最小口径）。自由布尔
+// 字面量赋值（b=true / b=false）落独立对象：代数区 boolean 行分组、值列
+// true/false、XML <element type="boolean"><value val="true|false"> 往返。
+// 依随布尔表达式（b=a>2）仍走 GeoNumeric(boolLike) 旧路径（回归口径）。
+// 继承 GeoNumeric：表达式层 refs/依赖解析（¬p、p∧q、If(p,…)）零改动按
+// 数值 1/0 识别（上游 getDouble 同款）；type() 供代数行/XML 区分
+class GeoBoolean : public GeoNumeric {
+public:
+    GeoBoolean() : GeoNumeric(GeoType::Boolean) { boolLike = true; }
+    // value 存 1/0（GeoNumeric 数值口径）；true ⇔ value != 0
+    std::string valueText() const override { return value != 0.0 ? "true" : "false"; }
+    std::string definitionText() const override { return value != 0.0 ? "true" : "false"; }
 };
 
 // 角（度数 0..360，从 BA 逆时针到 BC；画布上画弧）。上游 Angle(A,B,C)。
