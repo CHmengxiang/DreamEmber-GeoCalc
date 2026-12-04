@@ -169,6 +169,10 @@ public:
     GeoPoint *c = nullptr, *p1 = nullptr, *p2 = nullptr;   // 圆心 + 两半径端点
     bool diamMode = false;      // 158包 Semicircle(A,B)：无圆心对象，
                                // p1/p2 为直径端点，渲染/代数区现算中点
+    // 163包 CircumcircularArc(Sector)：外接圆派生圆心缓存（无圆心对象，
+    // calc 解外心填 cx/cy/r；渲染优先走此缓存）
+    double cx = 0, cy = 0, r = 0;
+    bool derivedCenter = false;   // 163包：圆心为派生缓存（Circumcircular）
     bool filled = true;        // Sector 默认填充；Arc 恒 false
     double fillAlpha = 0.12;   // 扇形填充不透明度（同 GeoAngle 口径）
     std::function<void(GeoSector *)> scalc;
@@ -968,6 +972,8 @@ class GeoPolygon : public GeoElement {
 public:
     GeoPolygon() : GeoElement(GeoType::Polygon) { color = {0x2C, 0x6B, 0xD4}; lineThickness = 3; }
     std::vector<GeoPoint *> verts;
+    // 163包 GGB对齐第四批：Polyline 开链标记（渲染不闭合、无填充）
+    bool polyOpen = false;
     bool image = false;
     std::vector<double> ivx, ivy;
     // 1.0.8.2 三维多边形（Polygon 收到任一 is3D 顶点）：2D 视图跳绘，

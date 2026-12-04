@@ -365,7 +365,11 @@ bool IsCommandCallName(const std::string &n)
         "frombase", "tobase", "isfactored", "nextprime", "previousprime",
         "indexof", "removeundefined", "randomelement",
         "tiedrank", "ordinalrank",
-        "shear", "stretch", "binomialcoefficient", "iterationlist"
+        "shear", "stretch", "binomialcoefficient", "iterationlist",
+        // 163包 GGB 对齐第四批（防劫持 + 嵌套实参实化）
+        "polyline", "perpendicularvector", "unitperpendicularvector",
+        "direction", "closestpoint", "barycenter", "interiorangles",
+        "circumcirculararc", "circumcircularsector"
     };
     std::string low;
     low.reserve(n.size());

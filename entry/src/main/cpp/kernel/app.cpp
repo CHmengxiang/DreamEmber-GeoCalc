@@ -7939,6 +7939,36 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         made = std::move(num);
         return true;
     }
+    // PointList(列表)：转点列表（上游 AlgoPointList：输出同型点列表）
+    if (cmdLower == "pointlist" && a.size() == 1) {
+        bool lit = false;
+        GeoList *L = listArg(a[0], lit);
+        if (!L) { made = nullptr; return true; }
+        auto out = std::make_unique<GeoList>();
+        out->cmdName = "PointList";
+        out->cmdArgs = a;
+        const std::vector<std::pair<double, double>> snapPts = L->points;
+        out->calc = [this, L, lit, snapPts](GeoList *g) {
+            g->points.clear();
+            g->pointRefs.clear();
+            g->values.clear();
+            if (lit) {
+                g->points = snapPts;
+            } else {
+                for (const std::string &rf : L->pointRefs) {
+                    GeoPoint *pp = lookupPoint(rf);
+                    g->pointRefs.push_back(rf);
+                    g->points.push_back(pp
+                        ? std::make_pair(pp->x, pp->y)
+                        : std::make_pair(0.0, 0.0));
+                }
+            }
+        };
+        if (!lit) out->inputs.push_back(L);
+        out->update();
+        made = std::move(out);
+        return true;
+    }
     // 162包 GGB对齐第四批：列表族（上游 AlgoIndexOf/AlgoRemoveUndefined/
     // AlgoRandomElement/AlgoTiedRank/AlgoOrdinalRank 口径）。
     // IndexOf(needle, list[, start])：1 起索引，文本子串同口径
@@ -8227,6 +8257,283 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         };
         out->update();
         made = std::move(out);
+        return true;
+    }
+    // 163包 GGB对齐第四批：几何族（上游 CmdPolyLine/CmdOrthogonalVector/
+    // CmdUnitOrthogonalVector/CmdDirection/AlgoClosestPoint/AlgoBarycenter/
+    // AlgoAnglePolygonND/CmdCircumcircleArc(Sector) 口径）。
+    // Polyline(点列)：开链折线（上游 GeoPolyLine；点列表或显式点参）
+    if (cmdLower == "polyline" && a.size() >= 1) {
+        std::vector<GeoPoint *> pts;
+        if (a.size() == 1) {
+            GeoList *L = dynamic_cast<GeoList *>(lookup(a[0]));
+            if (!L || !L->isPointList()) {
+                lastError = "Polyline 需要点列表或显式点列";
+                made = nullptr;
+                return true;
+            }
+            for (size_t i = 0; i < L->pointRefs.size(); ++i) {
+                GeoPoint *pp = lookupPoint(L->pointRefs[i]);
+                if (!pp) { lastError = "点列表引用失效: " + L->pointRefs[i]; made = nullptr; return true; }
+                pts.push_back(pp);
+            }
+        } else {
+            for (const std::string &s : a) {
+                CmdPt qp;
+                if (!cmdPointArg(s, qp) || !qp.ref) {
+                    lastError = "Polyline 点参须为已存在的点: " + s;
+                    made = nullptr;
+                    return true;
+                }
+                pts.push_back(qp.ref);
+            }
+        }
+        if (pts.size() < 2) {
+            lastError = "Polyline 至少需要两个点";
+            made = nullptr;
+            return true;
+        }
+        auto pg = std::make_unique<GeoPolygon>();
+        pg->polyOpen = true;
+        pg->verts = pts;
+        pg->cmdName = "Polyline";
+        pg->cmdArgs = a;
+        for (GeoPoint *pv : pts) pg->inputs.push_back(pv);
+        made = std::move(pg);
+        return true;
+    }
+    // PerpendicularVector(line) / UnitPerpendicularVector(line)：线的法向
+    // 向量（上游 AlgoOrthoVectorLine：方向 = 线法向 (a,b)；单位化变体）
+    if ((cmdLower == "perpendicularvector" || cmdLower == "unitperpendicularvector")
+        && a.size() == 1) {
+        GeoLine *ln = dynamic_cast<GeoLine *>(lookup(a[0]));
+        if (!ln) {
+            lastError = "垂直向量需要直线";
+            made = nullptr;
+            return true;
+        }
+        const bool unit = (cmdLower == "unitperpendicularvector");
+        auto v = std::make_unique<GeoVector>();
+        v->image = true;
+        v->cmdName = cmdLower == "perpendicularvector" ? "PerpendicularVector"
+            : "UnitPerpendicularVector";
+        v->cmdArgs = a;
+        v->inputs.push_back(ln);
+        v->calc = [ln, unit](GeoVector *q) {
+            double nx = ln->a, ny = ln->b;
+            double nl = sqrt(nx * nx + ny * ny);
+            if (unit && nl > 1e-12) { nx /= nl; ny /= nl; }
+            q->ix1 = 0; q->iy1 = 0;
+            q->ix2 = nx; q->iy2 = ny;
+        };
+        v->update();
+        made = std::move(v);
+        return true;
+    }
+    // Direction(line)：线方向单位向量（上游 CmdUnitVector normalize=false
+    // 口径：方向 (−b,a)/|(−b,a)|）
+    if (cmdLower == "direction" && a.size() == 1) {
+        GeoLine *ln = dynamic_cast<GeoLine *>(lookup(a[0]));
+        if (!ln) {
+            lastError = "Direction 需要直线";
+            made = nullptr;
+            return true;
+        }
+        auto v = std::make_unique<GeoVector>();
+        v->image = true;
+        v->cmdName = "Direction";
+        v->cmdArgs = a;
+        v->inputs.push_back(ln);
+        v->calc = [ln](GeoVector *q) {
+            double dx = -ln->b, dy = ln->a;
+            double dl = sqrt(dx * dx + dy * dy);
+            if (dl > 1e-12) { dx /= dl; dy /= dl; }
+            q->ix1 = 0; q->iy1 = 0;
+            q->ix2 = dx; q->iy2 = dy;
+        };
+        v->update();
+        made = std::move(v);
+        return true;
+    }
+    // ClosestPoint(对象, P)：对象上离 P 最近的点（上游 AlgoClosestPoint：
+    // 线 = 垂足、圆 = 径向投影、线段 = 端点夹紧）
+    if (cmdLower == "closestpoint" && a.size() == 2) {
+        GeoElement *obj = lookup(a[0]);
+        GeoPoint *P = resolvePointArg(a[1]);
+        if (!obj || !P) {
+            lastError = "ClosestPoint 需要对象与点";
+            made = nullptr;
+            return true;
+        }
+        auto out = std::make_unique<GeoPoint>();
+        out->cmdName = "ClosestPoint";
+        out->cmdArgs = a;
+        out->inputs.push_back(obj);
+        out->inputs.push_back(P);
+        out->calc = [obj, P](GeoPoint *q) {
+            if (GeoLine *ln = dynamic_cast<GeoLine *>(obj)) {
+                // 垂足：t = ((P−Q)·d)/|d|²，Q 取线上任一点
+                double qx, qy;
+                if (fabs(ln->b) > 1e-15) { qx = 0; qy = ln->c / ln->b; }
+                else { qx = ln->c / ln->a; qy = 0; }
+                const double dx = -ln->b, dy = ln->a;
+                const double t = ((P->x - qx) * dx + (P->y - qy) * dy)
+                    / (dx * dx + dy * dy);
+                q->x = qx + t * dx;
+                q->y = qy + t * dy;
+                return;
+            }
+            if (GeoCircle *cc = dynamic_cast<GeoCircle *>(obj)) {
+                // 径向投影：方向 C→P 归一化乘半径
+                double dx = P->x - cc->center->x, dy = P->y - cc->center->y;
+                double dl = sqrt(dx * dx + dy * dy);
+                if (dl < 1e-12) { q->x = cc->center->x; q->y = cc->center->y; return; }
+                q->x = cc->center->x + dx / dl * cc->radius;
+                q->y = cc->center->y + dy / dl * cc->radius;
+                return;
+            }
+            if (GeoSegment *sg = dynamic_cast<GeoSegment *>(obj)) {
+                // 端点夹紧
+                double ax = sg->ex1(), ay = sg->ey1();
+                double bx = sg->ex2(), by = sg->ey2();
+                double dx = bx - ax, dy = by - ay;
+                double len2 = dx * dx + dy * dy;
+                if (len2 < 1e-24) { q->x = ax; q->y = ay; return; }
+                double t = ((P->x - ax) * dx + (P->y - ay) * dy) / len2;
+                if (t < 0) t = 0;
+                if (t > 1) t = 1;
+                q->x = ax + t * dx;
+                q->y = ay + t * dy;
+                return;
+            }
+            q->x = NAN;
+            q->y = NAN;
+        };
+        out->update();
+        made = std::move(out);
+        return true;
+    }
+    // Barycenter(点列, 权重列)（上游 AlgoBarycenter：ΣwᵢPᵢ/Σwᵢ）
+    if (cmdLower == "barycenter" && a.size() == 2) {
+        GeoList *Pts = dynamic_cast<GeoList *>(lookup(a[0]));
+        GeoList *Ws = dynamic_cast<GeoList *>(lookup(a[1]));
+        if (!Pts || !Pts->isPointList() || !Ws) {
+            lastError = "Barycenter 需要点列表与权重列表";
+            made = nullptr;
+            return true;
+        }
+        if (Pts->points.size() != Ws->values.size()) {
+            lastError = "Barycenter 点数与权重数不一致";
+            made = nullptr;
+            return true;
+        }
+        auto out = std::make_unique<GeoPoint>();
+        out->cmdName = "Barycenter";
+        out->cmdArgs = a;
+        out->inputs.push_back(Pts);
+        out->inputs.push_back(Ws);
+        out->calc = [Pts, Ws](GeoPoint *q) {
+            double sw = 0, sx = 0, sy = 0;
+            for (size_t i = 0; i < Pts->points.size(); ++i) {
+                double w = Ws->values[i];
+                sx += Pts->points[i].first * w;
+                sy += Pts->points[i].second * w;
+                sw += w;
+            }
+            if (fabs(sw) < 1e-12) { q->x = NAN; q->y = NAN; return; }
+            q->x = sx / sw;
+            q->y = sy / sw;
+        };
+        out->update();
+        made = std::move(out);
+        return true;
+    }
+    // InteriorAngles(多边形)：内角列（上游 AlgoAnglePolygonND：顶点处
+    // 前向-顶点-后向角；列表输出）
+    if (cmdLower == "interiorangles" && a.size() == 1) {
+        GeoPolygon *pg = dynamic_cast<GeoPolygon *>(lookup(a[0]));
+        if (!pg || pg->verts.size() < 3) {
+            lastError = "InteriorAngles 需要至少三边形";
+            made = nullptr;
+            return true;
+        }
+        auto out = std::make_unique<GeoList>();
+        out->cmdName = "InteriorAngles";
+        out->cmdArgs = a;
+        out->inputs.push_back(pg);
+        out->calc = [pg](GeoList *g) {
+            g->values.clear();
+            const size_t n = pg->verts.size();
+            for (size_t i = 0; i < n; ++i) {
+                const double bx = pg->verts[i]->x, by = pg->verts[i]->y;
+                const double ax = pg->verts[(i + n - 1) % n]->x, ay = pg->verts[(i + n - 1) % n]->y;
+                const double cx = pg->verts[(i + 1) % n]->x, cy = pg->verts[(i + 1) % n]->y;
+                // 角在 b：向量 b→a 与 b→c 夹角（内角 = 劣角口径）
+                const double u1x = ax - bx, u1y = ay - by;
+                const double u2x = cx - bx, u2y = cy - by;
+                const double n1 = sqrt(u1x * u1x + u1y * u1y);
+                const double n2 = sqrt(u2x * u2x + u2y * u2y);
+                double ang = NAN;
+                if (n1 > 1e-12 && n2 > 1e-12) {
+                    double cosv = (u1x * u2x + u1y * u2y) / (n1 * n2);
+                    if (cosv > 1) cosv = 1;
+                    if (cosv < -1) cosv = -1;
+                    ang = acos(cosv) * 180.0 / M_PI;
+                }
+                g->values.push_back(ang);
+            }
+        };
+        out->update();
+        made = std::move(out);
+        return true;
+    }
+    // CircumcircularArc(A,B,C) / CircumcircularSector(A,B,C)：三点外接
+    // 圆上的弧/扇形（上游 CmdCircumcircleArc(Sector)：外心 + A→C 弧过 B）
+    if ((cmdLower == "circumcirculararc" || cmdLower == "circumcircularsector")
+        && a.size() == 3) {
+        GeoPoint *p1 = lookupPoint(a[0]);
+        GeoPoint *p2 = lookupPoint(a[1]);
+        GeoPoint *p3 = lookupPoint(a[2]);
+        if (!p1 || !p2 || !p3) {
+            lastError = "Circumcircular 需要三个点";
+            made = nullptr;
+            return true;
+        }
+        auto mk = [&](bool filled) {
+            auto s = std::make_unique<GeoSector>();
+            s->filled = filled;
+            s->diamMode = false;
+            s->derivedCenter = true;
+            s->p1 = p1;
+            s->p2 = p3;
+            s->cmdName = cmdLower == "circumcirculararc" ? "CircumcircularArc"
+                : "CircumcircularSector";
+            s->cmdArgs = a;
+            s->inputs.push_back(p1);
+            s->inputs.push_back(p2);
+            s->inputs.push_back(p3);
+            s->scalc = [p1, p2, p3, filled](GeoSector *g) {
+                // 外心：垂直平分线交点（同 Circumcircle 口径）
+                const double d1x = p2->x - p1->x, d1y = p2->y - p1->y;
+                const double d2x = p3->x - p1->x, d2y = p3->y - p1->y;
+                const double det = 2.0 * (d1x * d2y - d1y * d2x);
+                if (fabs(det) < 1e-12) { g->r = 0; return; }
+                const double m1 = p2->x * p2->x + p2->y * p2->y
+                    - p1->x * p1->x - p1->y * p1->y;
+                const double m2 = p3->x * p3->x + p3->y * p3->y
+                    - p1->x * p1->x - p1->y * p1->y;
+                const double b1 = m1 - 2.0 * (d1x * p1->x + d1y * p1->y);
+                const double b2 = m2 - 2.0 * (d2x * p1->x + d2y * p1->y);
+                g->cx = p1->x + (b1 * d2y - b2 * d1y) / det;
+                g->cy = p1->y + (b2 * d1x - b1 * d2x) / det;
+                g->r = sqrt((g->cx - p1->x) * (g->cx - p1->x)
+                    + (g->cy - p1->y) * (g->cy - p1->y));
+                g->filled = filled;
+            };
+            s->update();
+            return s;
+        };
+        made = std::move(mk(cmdLower == "circumcircularsector"));
         return true;
     }
     // 1.2.0.3 Asymptote(h[, n])：双曲线两渐近线（方向 sgn·a·û + b·v̂ 过中心，
@@ -23953,6 +24260,9 @@ void Kernel::render(std::vector<DrawCmd> &out)
             if (S->diamMode) {
                 ccx = (S->p1->x + S->p2->x) / 2.0;
                 ccy = (S->p1->y + S->p2->y) / 2.0;
+            } else if (S->derivedCenter) {
+                ccx = S->cx;
+                ccy = S->cy;
             } else if (!S->c) {
                 break;
             } else {
@@ -23972,8 +24282,9 @@ void Kernel::render(std::vector<DrawCmd> &out)
                 return d;
             }();
             if (ccw < 1e-9) break;
-            // 半径 = 圆心到 p1 距离（像素）
-            double R = std::hypot(S->p1->x - ccx, S->p1->y - ccy)
+            // 半径 = 圆心到 p1 距离（像素）；派生圆心用缓存 r
+            double R = (S->derivedCenter ? S->r
+                       : std::hypot(S->p1->x - ccx, S->p1->y - ccy))
                        * view.xscale;
             if (R < 2.0) break;
             if (S->filled && S->fillAlpha > 0.003) {
@@ -24216,7 +24527,7 @@ void Kernel::render(std::vector<DrawCmd> &out)
             GeoPolygon *pg = static_cast<GeoPolygon *>(g);
             if (pg->is3D) break;   // 1.0.8.2 三维多边形只在 render3D 绘制
             size_t n = pg->image ? pg->ivx.size() : pg->verts.size();
-            if (n < 3) break;
+            if (n < 2) break;
             std::vector<float> poly;
             poly.reserve(n * 2);
             double gx = 0, gy = 0;
@@ -24229,7 +24540,7 @@ void Kernel::render(std::vector<DrawCmd> &out)
                 gx += ppx;
                 gy += ppy;
             }
-            if (pg->fillAlpha > 0.003) {
+            if (!pg->polyOpen && pg->fillAlpha > 0.003 && n >= 3) {
                 DrawCmd fill;
                 fill.op = DrawOp::FillPoly;
                 fill.color = RgbaFromHex(ObjectColor(pg->color, darkTheme), pg->fillAlpha);
@@ -24241,8 +24552,10 @@ void Kernel::render(std::vector<DrawCmd> &out)
             st.color = ObjectColor(GeoColor{0, 0, 0}, darkTheme);
             st.lineWidth = pg->lineThickness / 3.0f;
             st.pts = poly;
-            st.pts.push_back(poly[0]);   // 闭合
-            st.pts.push_back(poly[1]);
+            if (!pg->polyOpen) {
+                st.pts.push_back(poly[0]);   // 闭合
+                st.pts.push_back(poly[1]);
+            }
             if (pg->selected) {
                 DrawCmd h = st;
                 h.color = selHalo;
