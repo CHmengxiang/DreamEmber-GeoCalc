@@ -3789,6 +3789,116 @@ static void PointStat(const std::vector<std::pair<double, double>> &pts,
     oy = ListStat(ys, kind);
 }
 
+// 164包 GGB对齐第五批包1 统计量助手（上游 GeoListUtils/AlgoPMCC 口径）：
+// QuartileAt：排序后 (n−1)·p 线性插值（p∈[0,1]，n≥1）
+static double QuartileAt(std::vector<double> v, double p)
+{
+    if (v.empty() || p < 0 || p > 1) return NAN;
+    std::sort(v.begin(), v.end());
+    const double pos = (double)(v.size() - 1) * p;
+    const size_t lo = (size_t)std::floor(pos);
+    if (lo + 1 >= v.size()) return v.back();
+    const double frac = pos - (double)lo;
+    return v[lo] + frac * (v[lo + 1] - v[lo]);
+}
+
+// TwoListStat：双列表统计。covariance=Σ(x−x̄)(y−ȳ)/(n−1)（样本口径，
+// 与我方 Variance/SD 同族）；pmcc=cov/(sx·sy)（样本 SD）；spearman=
+// TiedRank 平均秩后 Pearson（长度不齐/退化 → NaN）
+static double TwoListStat(const std::vector<double> &x,
+                          const std::vector<double> &y, const std::string &kind)
+{
+    const size_t n = x.size();
+    if (n < 2 || n != y.size()) return NAN;
+    double sx = 0, sy = 0;
+    for (size_t i = 0; i < n; ++i) { sx += x[i]; sy += y[i]; }
+    const double mx = sx / (double)n, my = sy / (double)n;
+    if (kind == "covariance") {
+        double acc = 0;
+        for (size_t i = 0; i < n; ++i) acc += (x[i] - mx) * (y[i] - my);
+        return acc / (double)(n - 1);
+    }
+    if (kind == "pmcc") {
+        double sxx = 0, syy = 0, sxy = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const double dx = x[i] - mx, dy = y[i] - my;
+            sxx += dx * dx; syy += dy * dy; sxy += dx * dy;
+        }
+        if (sxx <= 0 || syy <= 0) return NAN;
+        return sxy / std::sqrt(sxx * syy);
+    }
+    // spearman：平均秩（TiedRank 口径）再 Pearson
+    std::vector<double> rx(n), ry(n);
+    auto avgRanks = [](const std::vector<double> &v, std::vector<double> &r) {
+        std::vector<size_t> order(v.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::sort(order.begin(), order.end(),
+                  [&](size_t p, size_t q) { return v[p] < v[q]; });
+        size_t i = 0;
+        while (i < order.size()) {
+            size_t j = i;
+            while (j + 1 < order.size() && v[order[j + 1]] == v[order[i]]) ++j;
+            double avg = 0;
+            for (size_t k = i; k <= j; ++k) avg += (double)(k + 1);
+            avg /= (double)(j - i + 1);
+            for (size_t k = i; k <= j; ++k) r[order[k]] = avg;
+            i = j + 1;
+        }
+    };
+    avgRanks(x, rx);
+    avgRanks(y, ry);
+    double sxr = 0, syr = 0, sxry = 0;
+    for (size_t i = 0; i < n; ++i) {
+        sxr += rx[i]; syr += ry[i]; sxry += rx[i] * ry[i];
+    }
+    const double mrx = sxr / (double)n, mry = syr / (double)n;
+    double sxx = 0, syy = 0, sxy = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const double dx = rx[i] - mrx, dy = ry[i] - mry;
+        sxx += dx * dx; syy += dy * dy; sxy += dx * dy;
+    }
+    if (sxx <= 0 || syy <= 0) return NAN;
+    return sxy / std::sqrt(sxx * syy);
+}
+
+// SingleStat：单列表统计。geometricmean=exp(mean(ln x))（非正元素 NaN，
+// 命令层拒绝）；harmonicmean=n/Σ(1/x)（非正元素 NaN，命令层拒绝）；
+// mad=median(|x−median(x)|)；rootmeansquare=sqrt(mean(x²))
+static double SingleStat(const std::vector<double> &v, const std::string &kind)
+{
+    if (v.empty()) return NAN;
+    if (kind == "geometricmean") {
+        double acc = 0;
+        for (double x : v) {
+            if (x <= 0) return NAN;
+            acc += std::log(x);
+        }
+        return std::exp(acc / (double)v.size());
+    }
+    if (kind == "harmonicmean") {
+        double acc = 0;
+        for (double x : v) {
+            if (x <= 0) return NAN;
+            acc += 1.0 / x;
+        }
+        return (double)v.size() / acc;
+    }
+    if (kind == "mad") {
+        std::vector<double> s(v);
+        std::sort(s.begin(), s.end());
+        const double med = ListStat(s, "median");
+        std::vector<double> dev;
+        dev.reserve(v.size());
+        for (double x : v) dev.push_back(fabs(x - med));
+        std::sort(dev.begin(), dev.end());
+        return ListStat(dev, "median");
+    }
+    // rootmeansquare
+    double acc = 0;
+    for (double x : v) acc += x * x;
+    return std::sqrt(acc / (double)v.size());
+}
+
 // 1.0.6.1 线性回归批：正规方程解法（MᵗM·p = Mᵗy，列主元高斯消元）。
 // 上游用 QR 分解（commons-math）；N 数据点 ≤ 万级、阶数 ≤ 8 的场景两者
 // 结果一致且高斯消元实现小、无外部依赖。奇异（数据点重复 x 且阶数≥去重后
@@ -13351,7 +13461,234 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         return true;
     }
 
-    // Element(M, i, j)（1.0.7.6 二维寻址）：矩阵第 i 行 j 列元素 → 数值
+    // 164包 GGB对齐第五批包1（一百九十四包）：统计量族（上游
+    // AlgoQuartile/AlgoMode/AlgoCovariance/AlgoPMCC/AlgoSpearman/
+    // AlgoGeometricMean/AlgoHarmonicMean/AlgoSample/AlgoShuffle/
+    // AlgoMAD/AlgoRootMeanSquare 口径）。
+    // Quartile(L,p)/Q1/Q3/Quartile1/Quartile3/Percentile：排序后
+    // (n−1)·p 线性插值（上游 GeoListUtils 口径）；Mode → 众数列表
+    //（升序，全唯一 → 空列表）；Covariance/PMCC/Spearman 双列表
+    //（Spearman 先平均秩再 Pearson）；GeometricMean/HarmonicMean/
+    // MAD/RootMeanSquare 单列表。
+    if (cmdLower == "quartile" || cmdLower == "q1" || cmdLower == "q3"
+        || cmdLower == "quartile1" || cmdLower == "quartile3"
+        || cmdLower == "percentile") {
+        bool lit = false;
+        GeoList *L = listArg(a[0], lit, true);
+        if (!L || L->values.empty()) {
+            lastError = "分位数命令需要非空数值列表: " + a[0];
+            made = nullptr;
+            return true;
+        }
+        double p = 0.25;
+        if (cmdLower == "q3" || cmdLower == "quartile3") p = 0.75;
+        const bool hasP = !(cmdLower == "q1" || cmdLower == "q3"
+                            || cmdLower == "quartile1" || cmdLower == "quartile3");
+        if (hasP) {
+            if (a.size() != 2 || !numArg(a[1], p) || p < 0 || p > 1) {
+                lastError = "分位数命令需要 (列表, p)，p∈[0,1]: " + a[1];
+                made = nullptr;
+                return true;
+            }
+        } else if (a.size() != 1) {
+            lastError = "Q1/Q3 需要 (列表) 参数";
+            made = nullptr;
+            return true;
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        GeoList *src = L;
+        const std::string kind = cmdLower;
+        const double p0 = p;
+        n->cmdName = kind == "percentile" ? "Percentile"
+                   : kind == "q1" || kind == "quartile1" ? "Q1"
+                   : kind == "q3" || kind == "quartile3" ? "Q3" : "Quartile";
+        n->cmdArgs = a;
+        n->cmd = n->cmdName + "(" + a[0]
+               + (hasP ? ", " + a[1] : "") + ")";
+        if (lit) {
+            n->value = QuartileAt(src->values, p0);
+        } else {
+            n->calc = [src, p0]() { return QuartileAt(src->values, p0); };
+            n->update();
+            n->inputs = { src };
+        }
+        made = std::move(n);
+        return true;
+    }
+    // Mode(list) → 众数列表（升序；全唯一 → 空列表，上游同口径）
+    if (cmdLower == "mode" && a.size() == 1) {
+        bool lit = false;
+        GeoList *L = listArg(a[0], lit, true);
+        if (!L) { made = nullptr; return true; }
+        auto out = std::make_unique<GeoList>();
+        out->cmdName = "Mode";
+        out->cmdArgs = a;
+        const std::vector<double> snap = L->values;
+        out->calc = [L, lit, snap](GeoList *g) {
+            g->values.clear();
+            const std::vector<double> &vals = lit ? snap : L->values;
+            if (vals.empty()) return;
+            std::vector<double> s(vals);
+            std::sort(s.begin(), s.end());
+            size_t bestCnt = 0;
+            for (size_t i = 0; i < s.size();) {
+                size_t j = i;
+                while (j < s.size() && s[j] == s[i]) ++j;
+                bestCnt = std::max(bestCnt, j - i);
+                i = j;
+            }
+            for (size_t i = 0; i < s.size();) {
+                size_t j = i;
+                while (j < s.size() && s[j] == s[i]) ++j;
+                if (bestCnt > 1 && j - i == bestCnt) g->values.push_back(s[i]);
+                i = j;
+            }
+        };
+        if (!lit) out->inputs.push_back(L);
+        out->update();
+        made = std::move(out);
+        return true;
+    }
+    // Covariance(X,Y)/PMCC(X,Y)/Spearman(X,Y)：双列表（长度不齐拒绝）；
+    // Spearman 先平均秩（TiedRank 口径）再 Pearson
+    if (cmdLower == "covariance" || cmdLower == "pmcc"
+        || cmdLower == "spearman") {
+        if (a.size() != 2) {
+            lastError = "协方差/相关命令需要（列表, 列表）参数";
+            made = nullptr;
+            return true;
+        }
+        bool litA = false, litB = false;
+        GeoList *X = listArg(a[0], litA);
+        GeoList *Y = listArg(a[1], litB);
+        if (!X || !Y) { made = nullptr; return true; }
+        if (X->values.size() != Y->values.size() || X->values.empty()) {
+            lastError = "协方差/相关命令需要两个等长非空列表";
+            made = nullptr;
+            return true;
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        const std::string kind = cmdLower;
+        const std::vector<double> snapX = X->values, snapY = Y->values;
+        n->cmdName = kind == "covariance" ? "Covariance"
+                   : kind == "pmcc" ? "PMCC" : "Spearman";
+        n->cmdArgs = a;
+        n->cmd = n->cmdName + "(" + a[0] + ", " + a[1] + ")";
+        if (litA && litB) {
+            n->value = TwoListStat(snapX, snapY, kind);
+        } else {
+            n->calc = [X, Y, litA, litB, snapX, snapY, kind]() {
+                const std::vector<double> &x = litA ? snapX : X->values;
+                const std::vector<double> &y = litB ? snapY : Y->values;
+                return TwoListStat(x, y, kind);
+            };
+            n->update();
+            if (!litA) n->inputs.push_back(X);
+            if (!litB) n->inputs.push_back(Y);
+        }
+        made = std::move(n);
+        return true;
+    }
+    // GeometricMean/HarmonicMean/MAD/RootMeanSquare(list)
+    if (cmdLower == "geometricmean" || cmdLower == "harmonicmean"
+        || cmdLower == "mad" || cmdLower == "rootmeansquare") {
+        if (a.size() != 1) {
+            lastError = "统计命令需要（列表）参数";
+            made = nullptr;
+            return true;
+        }
+        bool lit = false;
+        GeoList *L = listArg(a[0], lit, true);
+        if (!L || L->values.empty()) {
+            lastError = "统计命令需要非空数值列表: " + a[0];
+            made = nullptr;
+            return true;
+        }
+        const std::string kind = cmdLower;
+        if (kind == "geometricmean" || kind == "harmonicmean") {
+            // 非正元素命令层拒绝（上游 undefined 口径，上报明确文案）
+            for (double v : L->values) {
+                if (!(v > 0)) {
+                    lastError = kind == "geometricmean"
+                        ? "GeometricMean 列表元素须为正数"
+                        : "HarmonicMean 列表元素须为正数";
+                    made = nullptr;
+                    return true;
+                }
+            }
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        GeoList *src = L;
+        const std::vector<double> snap = L->values;
+        n->cmdName = kind == "geometricmean" ? "GeometricMean"
+                   : kind == "harmonicmean" ? "HarmonicMean"
+                   : kind == "mad" ? "MAD" : "RootMeanSquare";
+        n->cmdArgs = a;
+        n->cmd = n->cmdName + "(" + a[0] + ")";
+        if (lit) {
+            n->value = SingleStat(src->values, kind);
+        } else {
+            n->calc = [src, kind]() { return SingleStat(src->values, kind); };
+            n->update();
+            n->inputs = { src };
+        }
+        made = std::move(n);
+        return true;
+    }
+    // Sample(list, n)：不放回抽样（n∈[1,size]，内核 rng 固定序列）；
+    // Shuffle(list)：随机排列（Fisher-Yates）。产物为依随列表。
+    if ((cmdLower == "sample" || cmdLower == "shuffle")
+        && (cmdLower == "shuffle" ? a.size() == 1 : a.size() == 2)) {
+        bool lit = false;
+        GeoList *L = listArg(a[0], lit, true);
+        if (!L || L->values.empty()) {
+            lastError = cmdLower == "sample" ? "Sample 需要非空列表"
+                                             : "Shuffle 需要非空列表";
+            made = nullptr;
+            return true;
+        }
+        if (cmdLower == "sample") {
+            double nv = 0;
+            if (!numArg(a[1], nv) || nv < 1 || nv > (double)L->values.size()) {
+                lastError = "Sample 数量须为 1..列表长度的数: " + a[1];
+                made = nullptr;
+                return true;
+            }
+        }
+        auto out = std::make_unique<GeoList>();
+        out->cmdName = cmdLower == "sample" ? "Sample" : "Shuffle";
+        out->cmdArgs = a;
+        const std::vector<double> snap = L->values;
+        size_t kN = 0;   // Sample 数量（构建期定格，calc 消费快照）
+        if (cmdLower == "sample") {
+            double nv = 0;
+            numArg(a[1], nv);
+            kN = (size_t)llround(nv);
+        } else {
+            kN = L->values.size();
+        }
+        out->calc = [this, L, lit, snap, kN, cmdLower](GeoList *g) {
+            const std::vector<double> &vals = lit ? snap : L->values;
+            if (vals.empty()) { g->values.clear(); return; }
+            std::vector<double> pool(vals);
+            size_t k = cmdLower == "sample"
+                ? std::min(kN, vals.size()) : vals.size();
+            // Fisher-Yates 部分打乱取前 k 个（不放回）
+            for (size_t i = 0; i < k; ++i) {
+                std::uniform_int_distribution<size_t> uid(i, pool.size() - 1);
+                std::swap(pool[i], pool[uid(rng_)]);
+            }
+            g->values.assign(pool.begin(), pool.begin() + k);
+        };
+        if (!lit) out->inputs.push_back(L);
+        out->update();
+        made = std::move(out);
+        return true;
+    }
+
     //（依随矩阵；越界/非矩阵拒绝。1 起下标口径同单参 Element，序号收数或
     // 数值对象现值）
     if (cmdLower == "element" && a.size() == 3) {
