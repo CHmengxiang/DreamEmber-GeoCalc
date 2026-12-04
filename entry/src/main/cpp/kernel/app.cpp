@@ -5479,6 +5479,7 @@ bool Kernel::macroReplay(const MacroDef &m, const std::vector<std::string> &args
 bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
                         const std::string &name, std::unique_ptr<GeoElement> &made)
 {
+    if (cmdLower == "integralbetween") fprintf(stderr, "DBG tryCommand got IB here");
     // 拆参数（保留原文供数值表达式解析）。深度感知：括号/花括号内的逗号
     // 不切分（Sequence(k^2, k, 1, mod(9,4)) 这类嵌套实参）；引号串内的
     // 逗号也不切（Text("a, b") 的文本内容）
@@ -13689,6 +13690,350 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         return true;
     }
 
+    // 165包 GGB对齐第五批包2（一百九十五包）：微积分族 + 方程两侧（上游
+    // AlgoLimit/AlgoNDerivative/AlgoTurningPoint/AlgoInflectionPoint/
+    // AlgoIntegralBetween/AlgoCompleteSquare/AlgoLeftSide/AlgoRightSide
+    // 口径；符号极限属 CAS disabled，数值口径同上游 NLimit 家族）。
+    // Limit(f,x0)：双侧收敛采样（h 收缩两侧一致）；LimitAbove/LimitBelow
+    // 单侧；发散/震荡 → NaN。NDerivative 中心差分（Derivative 一阶同款）。
+    // TurningPoint/InflectionPoint：区间扫描导数/二阶导变号 + 二分细化
+    // → 点列表。IntegralBetween=∫(f−g)。CompleteSquare 配方法 → 文本。
+    // LeftSide/RightSide("左=右")：方程两侧拆分。
+    if ((cmdLower == "limit" || cmdLower == "limitabove"
+         || cmdLower == "limitbelow") && a.size() == 2) {
+        GeoFunction *f = resolveFunctionArg(a[0]);
+        if (!f) {
+            lastError = "Limit 需要（函数, x0）";
+            made = nullptr;
+            return true;
+        }
+        double x0 = 0;
+        if (!numArg(a[1], x0)) {
+            lastError = "极限点须为数或数值对象: " + a[1];
+            made = nullptr;
+            return true;
+        }
+        const bool above = (cmdLower == "limitabove");
+        const bool below = (cmdLower == "limitbelow");
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        GeoFunction *src = f;
+        const double x00 = x0;
+        n->cmdName = above ? "LimitAbove" : below ? "LimitBelow" : "Limit";
+        n->cmdArgs = a;
+        n->cmd = n->cmdName + "(" + a[0] + ", " + a[1] + ")";
+        n->calc = [src, x00, above, below]() {
+            // h 收缩采样：单侧只取一侧；双侧要求两侧一致（震荡/发散 → NaN）
+            double prev = NAN, cur = NAN;
+            for (int k = 3; k <= 9; ++k) {
+                const double h = std::pow(10.0, -(double)k);
+                double lo = NAN, hi = NAN;
+                if (!above) {
+                    const double v = src->evalAt(x00 - h);
+                    if (std::isfinite(v)) lo = v;
+                }
+                if (!below) {
+                    const double v = src->evalAt(x00 + h);
+                    if (std::isfinite(v)) hi = v;
+                }
+                if (above) hi = src->evalAt(x00 + h);
+                if (below) lo = src->evalAt(x00 - h);
+                if (above) {
+                    if (!std::isfinite(hi)) return (double)NAN;
+                } else if (below) {
+                    if (!std::isfinite(lo)) return (double)NAN;
+                } else if (!std::isfinite(lo) || !std::isfinite(hi)) {
+                    return (double)NAN;
+                }
+                if (above || below) {
+                    cur = above ? hi : lo;
+                } else {
+                    cur = (hi + lo) / 2.0;
+                }
+                // 相邻采样差 O(h)（线性逼近），容差随 h 放宽；
+                // 发散序列（1/x 类）差值随 k 增长仍被捕获
+                if (std::isfinite(prev) && std::fabs(cur - prev)
+                    > 100.0 * h * (1.0 + std::fabs(cur))) {
+                    return (double)NAN;   // 收缩不收敛
+                }
+                prev = cur;
+            }
+            // 双侧最终一致性（最小 h 处）：1/x 类发散 cur 恒 0 但两侧分离
+            if (!above && !below) {
+                const double h = std::pow(10.0, -9.0);
+                const double loF = src->evalAt(x00 - h), hiF = src->evalAt(x00 + h);
+                if (!std::isfinite(loF) || !std::isfinite(hiF)
+                    || std::fabs(hiF - loF) > 1e-6 * (1.0 + std::fabs(hiF))) {
+                    return (double)NAN;
+                }
+            }
+            return cur;
+        };
+        n->update();
+        n->inputs = { f };
+        made = std::move(n);
+        return true;
+    }
+    // NDerivative(f, x0)：数值导数（中心差分，Derivative 一阶同款步长）
+    if (cmdLower == "nderivative" && a.size() == 2) {
+        GeoFunction *f = resolveFunctionArg(a[0]);
+        if (!f) {
+            lastError = "NDerivative 需要（函数, x0）";
+            made = nullptr;
+            return true;
+        }
+        double x0 = 0;
+        if (!numArg(a[1], x0)) {
+            lastError = "求导点须为数或数值对象: " + a[1];
+            made = nullptr;
+            return true;
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        GeoFunction *src = f;
+        const double x00 = x0;
+        n->cmdName = "NDerivative";
+        n->cmdArgs = a;
+        n->cmd = "NDerivative(" + a[0] + ", " + a[1] + ")";
+        n->calc = [src, x00]() {
+            const double eps = 1e-5 * std::max(1.0, std::fabs(x00));
+            return (src->evalAt(x00 + eps) - src->evalAt(x00 - eps)) / (2 * eps);
+        };
+        n->update();
+        n->inputs = { f };
+        made = std::move(n);
+        return true;
+    }
+    // TurningPoint(f, a, b) / InflectionPoint(f, a, b)：区间扫描导数（一阶/
+    // 二阶）变号 + 二分细化 → 点列表（依随函数）
+    if (cmdLower == "turningpoint" || cmdLower == "inflectionpoint") {
+        if (a.size() != 3) {
+            lastError = cmdLower == "turningpoint"
+                ? "TurningPoint 需要（函数, 下限, 上限）"
+                : "InflectionPoint 需要（函数, 下限, 上限）";
+            made = nullptr;
+            return true;
+        }
+        GeoFunction *f = resolveFunctionArg(a[0]);
+        if (!f) {
+            lastError = "扫描命令需要（函数, 下限, 上限）";
+            made = nullptr;
+            return true;
+        }
+        double lo = 0, hi = 0;
+        if (!numArg(a[1], lo) || !numArg(a[2], hi) || hi < lo) {
+            lastError = "区间须为（下限 ≤ 上限）的数";
+            made = nullptr;
+            return true;
+        }
+        const int order = (cmdLower == "turningpoint") ? 1 : 2;
+        const std::string kind = cmdLower;
+        auto out = std::make_unique<GeoList>();
+        out->cmdName = kind == "turningpoint" ? "TurningPoint" : "InflectionPoint";
+        out->cmdArgs = a;
+        GeoFunction *src = f;
+        const double l0 = lo, h0 = hi;
+        auto deriv = [src](double x, int ord) {
+            const double eps = 1e-4 * std::max(1.0, std::fabs(x));
+            if (ord == 1) {
+                return (src->evalAt(x + eps) - src->evalAt(x - eps)) / (2 * eps);
+            }
+            const double fl = src->evalAt(x - eps), fc = src->evalAt(x),
+                         fr = src->evalAt(x + eps);
+            return (fr - 2 * fc + fl) / (eps * eps);
+        };
+        out->calc = [src, deriv, l0, h0, kind, order](GeoList *g) {
+            g->points.clear();
+            const int steps = 400;
+            const double step = (h0 - l0) / steps;
+            double prevX = l0, prevD = deriv(l0, order);
+            for (int i = 1; i <= steps; ++i) {
+                const double x = l0 + i * step;
+                const double d = deriv(x, order);
+                bool cross = false;
+                if (std::isfinite(prevD) && std::isfinite(d)) {
+                    if (prevD * d < 0) {
+                        cross = true;
+                    } else if (d == 0 && prevD != 0) {
+                        // 网格点恰为零：查邻域符号判穿越（x⁴ 二阶导触零不穿越）
+                        const double dm = deriv(x - step / 2.0, order);
+                        const double dp = deriv(x + step / 2.0, order);
+                        if (std::isfinite(dm) && std::isfinite(dp) && dm * dp < 0) {
+                            cross = true;
+                        }
+                    }
+                }
+                if (cross) {
+                    // 二分细化导数零点
+                    double xa = prevX, xb = x;
+                    for (int k = 0; k < 60; ++k) {
+                        const double xm = (xa + xb) / 2.0;
+                        const double dm = deriv(xm, order);
+                        if (!std::isfinite(dm)) break;
+                        if (deriv(xa, order) * dm <= 0) xb = xm;
+                        else xa = xm;
+                    }
+                    const double xs = (xa + xb) / 2.0;
+                    g->points.push_back({ xs, src->evalAt(xs) });
+                }
+                prevX = x;
+                prevD = d;
+            }
+        };
+        out->update();
+        out->inputs = { f };
+        made = std::move(out);
+        return true;
+    }
+    // IntegralBetween(f, g, a, b)：∫(f−g)（Simpson，与 Integral 同口径）
+    if (cmdLower == "integralbetween" && a.size() == 4) {
+        GeoFunction *f = resolveFunctionArg(a[0]);
+        GeoFunction *g = resolveFunctionArg(a[1]);
+        if (!f) {
+            lastError = "IntegralBetween 需要（函数, 函数, 下限, 上限）";
+            made = nullptr;
+            return true;
+        }
+        if (!g) {
+            // 常数第二函数（IntegralBetween(sin(x),0,…)）：匿名常量函数兜底
+            Expr gc;
+            std::string gerr;
+            if (!gc.parse(a[1], gerr) || gc.containsX() || gc.containsY()
+                || !std::isfinite(gc.eval(0.0))) {
+                lastError = "IntegralBetween 需要（函数, 函数, 下限, 上限）";
+                made = nullptr;
+                return true;
+            }
+            auto gn = std::make_unique<GeoFunction>();
+            gn->src = a[1];
+            gn->body = gc;
+            g = gn.release();
+        }
+        double lo = 0, hi = 0;
+        if (!numArg(a[2], lo) || !numArg(a[3], hi)) {
+            lastError = "积分区间须为数";
+            made = nullptr;
+            return true;
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        GeoFunction *srcF = f, *srcG = g;
+        const double l0 = lo, h0 = hi;
+        n->cmdName = "IntegralBetween";
+        n->cmdArgs = a;
+        n->cmd = "IntegralBetween(" + a[0] + ", " + a[1] + ", " + a[2] + ", " + a[3] + ")";
+        n->calc = [srcF, srcG, l0, h0]() {
+            return Simpson(srcF, l0, h0, 512) - Simpson(srcG, l0, h0, 512);
+        };
+        n->update();
+        n->inputs = { f, g };
+        made = std::move(n);
+        return true;
+    }
+    // CompleteSquare(expr)：配方法 → 文本（二次 ax²+bx+c → a(x+p)²+q；
+    // 非二次拒绝）
+    if (cmdLower == "completesquare" && a.size() == 1) {
+        Expr body;
+        std::string perr;
+        if (!body.parse(a[0], perr)) {
+            lastError = "CompleteSquare 表达式无法解析: " + perr;
+            made = nullptr;
+            return true;
+        }
+        if (body.containsX() == false || body.containsY()) {
+            lastError = "CompleteSquare 需要关于 x 的二次表达式";
+            made = nullptr;
+            return true;
+        }
+        // 采样拟合二次系数（0..2 三点 Vandermonde，再验证 3..8 点）
+        std::vector<double> xs = { 0.0, 1.0, 2.0 }, ys = { 0.0, 0.0, 0.0 };
+        for (int j = 0; j < 3; ++j) ys[j] = body.eval(xs[j]);
+        std::vector<double> cc;
+        if (!SolveVandermonde(xs, ys, cc) || cc.size() != 3) {
+            lastError = "CompleteSquare 需要二次表达式";
+            made = nullptr;
+            return true;
+        }
+        for (int j = 3; j <= 8; ++j) {
+            const double x = (double)j;
+            if (std::fabs(body.eval(x) - PolyEvalCx(cc, CxVal{ x, 0.0 }).re)
+                > 1e-6 * (1.0 + std::fabs(body.eval(x)))) {
+                lastError = "CompleteSquare 需要二次表达式";
+                made = nullptr;
+                return true;
+            }
+        }
+        const double A = cc[2], B = cc[1], C = cc[0];
+        const double p = B / (2 * A);
+        const double q = C - B * B / (4 * A);
+        auto t = std::make_unique<GeoText>();
+        t->cmdName = "CompleteSquare";
+        t->cmdArgs = a;
+        t->segs.push_back({ true,
+            (A == 1.0 ? std::string("(x ") : FormatNum(A) + std::string("(x "))
+            + (p >= 0 ? "+ " : "− ") + FormatNum(std::fabs(p))
+            + ")²" + (q >= 0 ? "+ " : "− ") + FormatNum(std::fabs(q)) });
+        t->update();
+        made = std::move(t);
+        return true;
+    }
+    // LeftSide/RightSide("左=右")：方程两侧拆分（左 → 函数；右常数 →
+    // 数值，否则函数）
+    if ((cmdLower == "leftside" || cmdLower == "rightside")
+        && a.size() == 1 && a[0].size() >= 2 && a[0].front() == '"') {
+        const std::string bodyStr = a[0].substr(1, a[0].size() - 2);
+        const size_t eq = bodyStr.find('=');
+        if (eq == std::string::npos || bodyStr.find('=', eq + 1)
+            != std::string::npos) {
+            lastError = "LeftSide/RightSide 需要 \"左=右\" 形式的方程";
+            made = nullptr;
+            return true;
+        }
+        const std::string left = bodyStr.substr(0, eq);
+        const std::string right = bodyStr.substr(eq + 1);
+        const bool wantLeft = (cmdLower == "leftside");
+        const std::string expr = wantLeft ? left : right;
+        Expr body;
+        std::string perr;
+        if (!body.parse(expr, perr)) {
+            lastError = "方程侧面表达式无法解析: " + perr;
+            made = nullptr;
+            return true;
+        }
+        if (wantLeft) {
+            auto fn = std::make_unique<GeoFunction>();
+            fn->src = expr;
+            fn->body = body;
+            fn->cmdName = "LeftSide";
+            fn->cmdArgs = a;
+            fn->update();
+            made = std::move(fn);
+            return true;
+        }
+        // 右侧：常数 → 数值对象；否则函数
+        Expr probe;
+        std::string perr2;
+        if (probe.parse(right, perr2) && !probe.containsX()
+            && !probe.containsY()) {
+            auto n = std::make_unique<GeoNumeric>();
+            n->isFree = false;
+            n->value = probe.eval(0.0);
+            n->cmdName = "RightSide";
+            n->cmdArgs = a;
+            made = std::move(n);
+            return true;
+        }
+        auto fn = std::make_unique<GeoFunction>();
+        fn->src = right;
+        fn->body = body;
+        fn->cmdName = "RightSide";
+        fn->cmdArgs = a;
+        fn->update();
+        made = std::move(fn);
+        return true;
+    }
+
+    // Element(M, i, j)（1.0.7.6 二维寻址）：矩阵第 i 行 j 列元素 → 数值
     //（依随矩阵；越界/非矩阵拒绝。1 起下标口径同单参 Element，序号收数或
     // 数值对象现值）
     if (cmdLower == "element" && a.size() == 3) {
