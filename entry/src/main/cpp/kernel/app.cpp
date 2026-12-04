@@ -6674,6 +6674,979 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         made = std::move(cn);
         return true;
     }
+    // 161包 GGB对齐第四批：Conic（五点/系数，AlgoConicFivePoints +
+    // AlgoConicFromCoeffList 口径）。五点齐次叉积配两对退化锥外积组合
+    //（上游 compute 逐行移植）；6 系数 = ax²+bxy+cy²+dx+ey+f（setCoeffs
+    // 口径：q=[a c f b/2 d/2 e/2]）；3×2 网格系数列表同 AlgoConicFromCoeffList
+    // size==3 分支。分类走包1 classifyFromMatrix，渲染复用 appendConic2Plot
+    if (cmdLower == "conic" && (a.size() == 5 || a.size() == 6 || a.size() == 1)) {
+        auto mkConic = [&](const std::array<double, 6> &m)
+            -> std::unique_ptr<GeoConic2> {
+            auto cn = std::make_unique<GeoConic2>();
+            cn->genMode = 1;
+            for (int i = 0; i < 6; ++i) cn->q[i] = m[i];
+            cn->classifyFromMatrix(m.data());
+            cn->cmdName = "Conic";
+            cn->cmdArgs = a;
+            return cn;
+        };
+        if (a.size() == 5) {
+            GeoPoint *pts[5] = {};
+            bool ptOk = true;
+            for (int i = 0; i < 5; ++i) {
+                CmdPt qp;
+                if (!cmdPointArg(a[i], qp)) {
+                    lastError = "未找到点 " + a[i];
+                    made = nullptr;
+                    return true;
+                }
+                pts[i] = qp.ref;
+                if (i < 4 && !qp.lit) {
+                    // 字面点经闭包读现值（上游 GeoPoint 引用口径）
+                }
+            }
+            // 五点拟合闭包（上游 AlgoConicFivePoints.compute 逐行移植：
+            // 齐次叉积配退化锥外积 + e1/e2 组合）。字面点坐标快照进闭包
+            auto snap = std::array<std::pair<double, double>, 5>{};
+            for (int i = 0; i < 5; ++i) {
+                snap[i] = {pts[i] ? pts[i]->x : 0, pts[i] ? pts[i]->y : 0};
+            }
+            auto fit = [snap](const std::array<std::pair<double, double>, 5> &P)
+                -> std::array<double, 6> {
+                auto cross3 = [](double x1, double y1, double x2, double y2,
+                                 double &x, double &y, double &z) {
+                    x = y1 - y2;
+                    y = x2 - x1;
+                    z = x1 * y2 - y1 * x2;
+                };
+                double l0x, l0y, l0z, l1x, l1y, l1z, l2x, l2y, l2z, l3x, l3y, l3z;
+                cross3(P[0].first, P[0].second, P[1].first, P[1].second, l0x, l0y, l0z);
+                cross3(P[2].first, P[2].second, P[3].first, P[3].second, l1x, l1y, l1z);
+                cross3(P[0].first, P[0].second, P[2].first, P[2].second, l2x, l2y, l2z);
+                cross3(P[1].first, P[1].second, P[3].first, P[3].second, l3x, l3y, l3z);
+                // 归一化（上游 normalizeLines）
+                auto norm3 = [](double &x, double &y, double &z) {
+                    const double nrm = std::max(std::max(fabs(x), fabs(y)), fabs(z));
+                    if (nrm > 1) { x /= nrm; y /= nrm; z /= nrm; }
+                };
+                norm3(l0x, l0y, l0z); norm3(l1x, l1y, l1z);
+                norm3(l2x, l2y, l2z); norm3(l3x, l3y, l3z);
+                // 退化锥 A = l0⊗l1、B = l2⊗l3（非对称 3×3，外积）
+                double A[3][3], B[3][3];
+                auto outer = [](double ax, double ay, double az,
+                               double bx, double by, double bz,
+                               double M[3][3]) {
+                    M[0][0] = ax * bx; M[0][1] = ax * by; M[0][2] = ax * bz;
+                    M[1][0] = ay * bx; M[1][1] = ay * by; M[1][2] = ay * bz;
+                    M[2][0] = az * bx; M[2][1] = az * by; M[2][2] = az * bz;
+                };
+                outer(l0x, l0y, l0z, l1x, l1y, l1z, A);
+                outer(l2x, l2y, l2z, l3x, l3y, l3z, B);
+                // e1 = P4ᵀBP4、e2 = −P4ᵀAP4（上游 evalMatrix：对称化求和）
+                auto evalM = [](double M[3][3], double px, double py) {
+                    return M[0][0] * px * px + M[1][1] * py * py + M[2][2]
+                        + (M[0][1] + M[1][0]) * px * py
+                        + (M[0][2] + M[2][0]) * px
+                        + (M[1][2] + M[2][1]) * py;
+                };
+                double e1 = evalM(B, P[4].first, P[4].second);
+                double e2 = -evalM(A, P[4].first, P[4].second);
+                // 数值稳定（上游 shouldInvert/hugeForMatrix 简化：量级失衡时
+                // 归一 e1=1、e2 比值）
+                auto shouldInvert = [](double d) {
+                    return (fabs(d) > 1e-300 && fabs(d) < 1e-3) || fabs(d) > 1e3;
+                };
+                if (shouldInvert(e1) && shouldInvert(e2)) {
+                    if (fabs(e1) > 1e-12) { e2 = e2 / e1; e1 = 1; }
+                }
+                // C = e1·A + e2·B，对称化进 q[6]（上游 setMatrix flattenTo 对称口径）
+                double C[3][3];
+                for (int i = 0; i < 3; ++i)
+                    for (int j = 0; j < 3; ++j)
+                        C[i][j] = e1 * A[i][j] + e2 * B[i][j];
+                std::array<double, 6> q;
+                q[0] = C[0][0];
+                q[1] = C[1][1];
+                q[2] = C[2][2];
+                q[3] = (C[0][1] + C[1][0]) / 2;
+                q[4] = (C[0][2] + C[2][0]) / 2;
+                q[5] = (C[1][2] + C[2][1]) / 2;
+                return q;
+            };
+            auto cn = mkConic(std::array<double, 6>{});
+            cn->calc = [snap, pts, fit](GeoConic2 *g) {
+                std::array<std::pair<double, double>, 5> cur = snap;
+                for (int i = 0; i < 5; ++i) {
+                    if (pts[i]) { cur[i] = {pts[i]->x, pts[i]->y}; }
+                }
+                const std::array<double, 6> q = fit(cur);
+                for (int i = 0; i < 6; ++i) g->q[i] = q[i];
+                g->classifyFromMatrix(q.data());
+            };
+            for (int i = 0; i < 5; ++i) {
+                if (pts[i]) cn->inputs.push_back(pts[i]);
+            }
+            cn->update();
+            made = std::move(cn);
+            return true;
+        }
+        // 系数形：6 标量（上游 wrapInList 收 6 数值参）或 1 列表参
+        //（6 数值列表 / 3×2 网格）
+        auto coeffsFromArgs = [&]() -> std::array<double, 6> {
+            std::array<double, 6> q{};
+            if (a.size() == 6) {
+                for (int i = 0; i < 6; ++i) {
+                    double v = 0;
+                    if (!numArg(a[i], v)) {
+                        lastError = "系数不是数: " + a[i];
+                        made = nullptr;
+                        return q;
+                    }
+                    q[i] = v;
+                }
+                // 上游 setCoeffs(a,b,c,d,e,f)：q=[a c f b/2 d/2 e/2]
+                std::array<double, 6> m;
+                m[0] = q[0]; m[1] = q[2]; m[2] = q[5];
+                m[3] = q[1] / 2; m[4] = q[3] / 2; m[5] = q[4] / 2;
+                return m;
+            }
+            // 列表参：matrixArg 收字面/标签矩阵（3×2 网格），失败回落
+            // listArg（6 数值普通列表，CA9/CA10 口径）
+            bool litG = false;
+            GeoList *L = matrixArg(a[0], litG);
+            if (!L || !L->isMatrix) {
+                lastError.clear();
+                bool lit = false;
+                L = listArg(a[0], lit);
+            }
+            if (!L) {
+                lastError = "Conic 需要五点、六个系数或系数列表";
+                made = nullptr;
+                return q;
+            }
+            if (L->values.size() == 6) {
+                std::array<double, 6> m;
+                m[0] = L->values[0]; m[1] = L->values[2]; m[2] = L->values[5];
+                m[3] = L->values[1] / 2; m[4] = L->values[3] / 2; m[5] = L->values[4] / 2;
+                return m;
+            }
+            if (L->isMatrix && L->mrows == 3 && L->mcols == 3) {
+                // 3×3 系数网格（上游 AlgoConicFromCoeffList size==3 分支：
+                // setCoeffs(c00, c01+c10, c11, c02+c20, c12+c21, c22)）
+                // matrixArg 产物行主序扁平 values[i*mcols+j]
+                auto cell = [&](size_t i, size_t j) -> double {
+                    if (i >= (size_t)L->mrows || j >= (size_t)L->mcols) return 0;
+                    return L->values[(size_t)i * L->mcols + j];
+                };
+                std::array<double, 6> m;
+                m[0] = cell(0, 0);
+                m[1] = cell(1, 1);
+                m[2] = cell(2, 2);
+                m[3] = (cell(0, 1) + cell(1, 0)) / 2;
+                m[4] = (cell(0, 2) + cell(2, 0)) / 2;
+                m[5] = (cell(1, 2) + cell(2, 1)) / 2;
+                return m;
+            }
+            lastError = "系数列表须为 6 个数或 3×2 网格";
+            made = nullptr;
+            return q;
+        };
+        if (a.size() == 1) {
+            const std::array<double, 6> m = coeffsFromArgs();
+            if (m[0] == 0 && m[1] == 0 && m[2] == 0 && m[3] == 0
+                && m[4] == 0 && m[5] == 0 && !lastError.empty()) {
+                return true;
+            }
+            auto cn = mkConic(m);
+            cn->update();
+            made = std::move(cn);
+            return true;
+        }
+        const std::array<double, 6> m = coeffsFromArgs();
+        if (!lastError.empty()) return true;
+        auto cn = mkConic(m);
+        cn->update();
+        made = std::move(cn);
+        return true;
+    }
+    // 161包 GGB对齐第四批：CountIf（上游 AlgoCountIf：GeoNumeric 计数，
+    // 与 KeepIf 的过滤列表区分）。谓词解析同 KeepIf（refs 滑条随动），
+    // 逐元素代入谓词计数（数值元素直接求值；非数值元素上游 deepCopy 替换
+    // 变量——我方列表恒数值，按数值口径）
+    if (cmdLower == "countif" && a.size() == 2) {
+        bool lit = false;
+        GeoList *L = listArg(a[1], lit);
+        if (!L) { made = nullptr; return true; }
+        if (L->isPointList()) {
+            lastError = "CountIf 暂只支持数值列表";
+            made = nullptr;
+            return true;
+        }
+        std::string berr;
+        Expr bx;
+        GeoFunction *pred = nullptr;
+        bool refsOk = bx.parse(a[0], berr, std::string(), true)
+            && bx.containsX();
+        if (refsOk) {
+            for (const std::string &rn : bx.refs()) {
+                GeoElement *ge = lookup(rn);
+                if (dynamic_cast<GeoNumeric *>(ge) == nullptr) {
+                    refsOk = false;
+                    break;
+                }
+            }
+        }
+        if (refsOk && !bx.refs().empty()) {
+            auto anon = std::make_unique<GeoFunction>();
+            anon->src = a[0];
+            anon->body = std::move(bx);
+            pred = anon.release();
+            lastError.clear();
+        } else {
+            pred = resolveFunctionArg(a[0]);
+            if (!pred) { made = nullptr; return true; }
+        }
+        std::vector<std::pair<std::string, GeoNumeric *>> pdeps;
+        for (const std::string &rn : pred->body.refs()) {
+            GeoElement *ge = lookup(rn);
+            GeoNumeric *dn = dynamic_cast<GeoNumeric *>(ge);
+            if (!dn) {
+                lastError = "谓词引用须为数值对象: " + rn;
+                made = nullptr;
+                return true;
+            }
+            pdeps.emplace_back(rn, dn);
+        }
+        auto out = std::make_unique<GeoNumeric>();
+        out->isFree = false;
+        out->boolLike = false;
+        std::vector<double> snap = L->values;
+        GeoList *src = lit ? nullptr : L;
+        out->calc = [pred, pdeps, src, snap]() -> double {
+            double count = 0;
+            const std::vector<double> &vals = src ? src->values : snap;
+            for (double v : vals) {
+                GeoFunction tmpP;
+                tmpP.body = pred->body;
+                tmpP.refDeps = pdeps;
+                const double b = tmpP.evalAt(v);
+                if (b != 0.0 && std::isfinite(b)) count += 1.0;
+            }
+            return count;
+        };
+        out->cmdName = "CountIf";
+        out->cmdArgs = a;
+        out->inputs.push_back(L);
+        for (const auto &d : pdeps) out->inputs.push_back(d.second);
+        out->update();
+        made = std::move(out);
+        return true;
+    }
+    // 161包 GGB对齐第四批：圆锥曲线属性族（上游 AlgoCenterQuadricND/AlgoFocus/
+    // AlgoDirectrix/AlgoEccentricity/AlgoAxis/AlgoAxisLength/AlgoParabolaParameter/
+    // AlgoPolarLine 口径）。统一读 GeoConic2 缓存（焦点定义式与 Conic 系数式
+    // 共用：cx,cy,ux,vx,a,b,e,p,ctype,kind）。多输出（Focus/Directrix/Vertex
+    // 双产物）按 Asymptote 口径：命名=第一条，未命名单出自动名+cmdIndex=1
+    if (cmdLower == "center" && a.size() == 1) {
+        GeoConic2 *src = dynamic_cast<GeoConic2 *>(lookup(a[0]));
+        if (!src || !src->ok) {
+            lastError = "Center 仅支持已定义的圆锥曲线";
+            made = nullptr;
+            return true;
+        }
+        auto p = std::make_unique<GeoPoint>();
+        p->calc = [src](GeoPoint *q) {
+            q->x = src->cx;
+            q->y = src->cy;
+        };
+        p->inputs.push_back(src);
+        p->cmdName = "Center";
+        p->cmdArgs = a;
+        p->update();
+        made = std::move(p);
+        return true;
+    }
+    // Focus：双焦点（椭圆/双曲 center±linEcc·轴；圆=中心重合；抛物=顶点+p/2·轴，
+    // 第二焦点未定义——上游 AlgoFocus.compute 同款）
+    if (cmdLower == "focus" && a.size() == 1) {
+        GeoConic2 *src = dynamic_cast<GeoConic2 *>(lookup(a[0]));
+        if (!src || !src->ok) {
+            lastError = "Focus 仅支持已定义的圆锥曲线";
+            made = nullptr;
+            return true;
+        }
+        auto linEccOf = [](const GeoConic2 *g) {
+            if (g->kind == 1) return sqrt(g->a * g->a + g->b * g->b);
+            if (g->kind == 0) return sqrt(std::max(0.0, g->a * g->a - g->b * g->b));
+            return g->p / 2;
+        };
+        auto mkFocus = [&](int idx) -> std::unique_ptr<GeoPoint> {
+            auto p = std::make_unique<GeoPoint>();
+            if (src->kind == 2) {
+                if (idx == 0) {
+                    p->calc = [src](GeoPoint *q) {
+                        q->x = src->cx + src->p / 2 * src->ux;
+                        q->y = src->cy + src->p / 2 * src->uy;
+                    };
+                } else {
+                    p->visible = false;   // 上游 focus[1].setUndefined
+                    p->calc = [](GeoPoint *q) { q->x = NAN; q->y = NAN; };
+                }
+            } else {
+                const double le = linEccOf(src);
+                const double sgn = idx == 0 ? -1.0 : 1.0;
+                p->calc = [src, le, sgn](GeoPoint *q) {
+                    q->x = src->cx + sgn * le * src->ux;
+                    q->y = src->cy + sgn * le * src->uy;
+                };
+            }
+            return p;
+        };
+        int nth2 = -1;
+        if (!name.empty()) nth2 = 0;
+        auto f0 = mkFocus(0);
+        f0->inputs.push_back(src);
+        f0->cmdName = "Focus";
+        f0->cmdArgs = a;
+        f0->update();
+        made = std::move(f0);
+        if (nth2 < 0) {
+            auto f1 = mkFocus(1);
+            f1->inputs.push_back(src);
+            f1->cmdName = "Focus";
+            f1->cmdArgs = a;
+            f1->cmdIndex = 1;
+            f1->update();
+            extras_.push_back(std::move(f1));
+        }
+        return true;
+    }
+    // Directrix：抛物单准线（过顶点−p/2·轴，方向⊥轴）；椭圆/双曲双准线
+    //（中心±a/e·轴，方向沿短轴——上游 AlgoDirectrix GGB-183 口径）
+    if (cmdLower == "directrix" && a.size() == 1) {
+        GeoConic2 *src = dynamic_cast<GeoConic2 *>(lookup(a[0]));
+        if (!src || !src->ok) {
+            lastError = "Directrix 仅支持已定义的圆锥曲线";
+            made = nullptr;
+            return true;
+        }
+        auto mkDir = [&](int idx) -> std::unique_ptr<GeoLine> {
+            auto l = std::make_unique<GeoLine>();
+            if (src->kind == 2) {
+                if (idx == 0) {
+                    // 上游：准线法向 = (−v_y, v_x)（v̂ 旋转 90°，⊥轴）
+                    l->calc = [src](GeoLine *g) {
+                        g->a = -src->vy;
+                        g->b = src->vx;
+                        const double px = src->cx - src->p / 2 * src->ux;
+                        const double py = src->cy - src->p / 2 * src->uy;
+                        g->c = g->a * px + g->b * py;
+                    };
+                } else {
+                    l->visible = false;
+                    l->calc = [](GeoLine *g) { g->a = 0; g->b = 0; g->c = 0; };
+                }
+            } else {
+                const double e = src->e;
+                const double sgn = idx == 0 ? -1.0 : 1.0;
+                l->calc = [src, e, sgn](GeoLine *g) {
+                    g->a = -src->vy;   // 法向 = (−v_y, v_x)（上游 directrix 口径）
+                    g->b = src->vx;
+                    const double px = src->cx + sgn * src->a / e * src->ux;
+                    const double py = src->cy + sgn * src->a / e * src->uy;
+                    g->c = g->a * px + g->b * py;
+                };
+            }
+            return l;
+        };
+        int nth2 = -1;
+        if (!name.empty()) nth2 = 0;
+        auto d0 = mkDir(0);
+        d0->inputs.push_back(src);
+        d0->cmdName = "Directrix";
+        d0->cmdArgs = a;
+        d0->update();
+        made = std::move(d0);
+        if (nth2 < 0 && src->kind != 2) {
+            auto d1 = mkDir(1);
+            d1->inputs.push_back(src);
+            d1->cmdName = "Directrix";
+            d1->cmdArgs = a;
+            d1->cmdIndex = 1;
+            d1->update();
+            extras_.push_back(std::move(d1));
+        } else if (nth2 < 0 && src->kind == 2) {
+            // 抛物第二准线未定义（上游同口径：仅一条）
+            auto d1 = std::make_unique<GeoLine>();
+            d1->visible = false;
+            d1->inputs.push_back(src);
+            d1->cmdName = "Directrix";
+            d1->cmdArgs = a;
+            d1->cmdIndex = 1;
+            extras_.push_back(std::move(d1));
+        }
+        return true;
+    }
+    // Vertex：椭圆/双曲长轴两端点（center±a·轴）；抛物顶点（第二未定义）
+    //（上游 AlgoVertexConic.compute 同款）
+    if (cmdLower == "vertex" && a.size() == 1) {
+        GeoConic2 *src = dynamic_cast<GeoConic2 *>(lookup(a[0]));
+        if (!src || !src->ok) {
+            lastError = "Vertex 仅支持已定义的圆锥曲线";
+            made = nullptr;
+            return true;
+        }
+        auto mkVert = [&](int idx) -> std::unique_ptr<GeoPoint> {
+            auto p = std::make_unique<GeoPoint>();
+            if (src->kind == 2) {
+                if (idx == 0) {
+                    p->calc = [src](GeoPoint *q) {
+                        q->x = src->cx;
+                        q->y = src->cy;
+                    };
+                } else {
+                    p->visible = false;
+                    p->calc = [](GeoPoint *q) { q->x = NAN; q->y = NAN; };
+                }
+            } else {
+                const double sgn = idx == 0 ? -1.0 : 1.0;
+                p->calc = [src, sgn](GeoPoint *q) {
+                    q->x = src->cx + sgn * src->a * src->ux;
+                    q->y = src->cy + sgn * src->a * src->uy;
+                };
+            }
+            return p;
+        };
+        int nth2 = -1;
+        if (!name.empty()) nth2 = 0;
+        auto v0 = mkVert(0);
+        v0->inputs.push_back(src);
+        v0->cmdName = "Vertex";
+        v0->cmdArgs = a;
+        v0->update();
+        made = std::move(v0);
+        if (nth2 < 0) {
+            auto v1 = mkVert(1);
+            v1->inputs.push_back(src);
+            v1->cmdName = "Vertex";
+            v1->cmdArgs = a;
+            v1->cmdIndex = 1;
+            v1->update();
+            extras_.push_back(std::move(v1));
+        }
+        return true;
+    }
+    // Eccentricity/LinearEccentricity/SemiMajor(SemiMinor)(AxisLength)/
+    // First(Second)Axis(+Length)/Parameter（上游 AlgoEccentricity/
+    // AlgoAxis/AlgoAxisLength/AlgoParabolaParameter 口径；圆 e=0、
+    // 抛物 e=1/p/2、退化未定义）
+    if (cmdLower == "eccentricity" && a.size() == 1) {
+        GeoConic2 *src = dynamic_cast<GeoConic2 *>(lookup(a[0]));
+        if (!src || !src->ok || src->ctype == 4) {
+            lastError = "Eccentricity 仅支持已定义非退化圆锥曲线";
+            made = nullptr;
+            return true;
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        n->calc = [src]() -> double { return src->e; };
+        n->cmdName = "Eccentricity";
+        n->cmdArgs = a;
+        n->inputs.push_back(src);
+        n->update();
+        made = std::move(n);
+        return true;
+    }
+    if (cmdLower == "lineareccentricity" && a.size() == 1) {
+        GeoConic2 *src = dynamic_cast<GeoConic2 *>(lookup(a[0]));
+        if (!src || !src->ok || src->ctype == 4) {
+            lastError = "LinearEccentricity 仅支持已定义非退化圆锥曲线";
+            made = nullptr;
+            return true;
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        n->calc = [src]() -> double {
+            if (src->kind == 1) return sqrt(src->a * src->a + src->b * src->b);
+            if (src->kind == 0) {
+                return sqrt(std::max(0.0, src->a * src->a - src->b * src->b));
+            }
+            return src->p / 2;
+        };
+        n->cmdName = "LinearEccentricity";
+        n->cmdArgs = a;
+        n->inputs.push_back(src);
+        n->update();
+        made = std::move(n);
+        return true;
+    }
+    // 半轴/轴长：a/b 与 2a/2b（上游 getHalfAxes 口径；抛物轴长未定义）
+    if (cmdLower == "semimajoraxislength" && a.size() == 1) {
+        GeoConic2 *src = dynamic_cast<GeoConic2 *>(lookup(a[0]));
+        if (!src || !src->ok || src->kind == 2) {
+            lastError = "SemiMajorAxisLength 仅支持椭圆/双曲线";
+            made = nullptr;
+            return true;
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        n->calc = [src]() -> double { return src->a; };
+        n->cmdName = "SemiMajorAxisLength";
+        n->cmdArgs = a;
+        n->inputs.push_back(src);
+        n->update();
+        made = std::move(n);
+        return true;
+    }
+    if (cmdLower == "semiminoraxislength" && a.size() == 1) {
+        GeoConic2 *src = dynamic_cast<GeoConic2 *>(lookup(a[0]));
+        if (!src || !src->ok || src->kind == 2) {
+            lastError = "SemiMinorAxisLength 仅支持椭圆/双曲线";
+            made = nullptr;
+            return true;
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        n->calc = [src]() -> double { return src->b; };
+        n->cmdName = "SemiMinorAxisLength";
+        n->cmdArgs = a;
+        n->inputs.push_back(src);
+        n->update();
+        made = std::move(n);
+        return true;
+    }
+    if (cmdLower == "firstaxislength" && a.size() == 1) {
+        GeoConic2 *src = dynamic_cast<GeoConic2 *>(lookup(a[0]));
+        if (!src || !src->ok || src->kind == 2) {
+            lastError = "FirstAxisLength 仅支持椭圆/双曲线";
+            made = nullptr;
+            return true;
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        n->calc = [src]() -> double { return 2 * src->a; };
+        n->cmdName = "FirstAxisLength";
+        n->cmdArgs = a;
+        n->inputs.push_back(src);
+        n->update();
+        made = std::move(n);
+        return true;
+    }
+    if (cmdLower == "secondaxislength" && a.size() == 1) {
+        GeoConic2 *src = dynamic_cast<GeoConic2 *>(lookup(a[0]));
+        if (!src || !src->ok || src->kind == 2) {
+            lastError = "SecondAxisLength 仅支持椭圆/双曲线";
+            made = nullptr;
+            return true;
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        n->calc = [src]() -> double { return 2 * src->b; };
+        n->cmdName = "SecondAxisLength";
+        n->cmdArgs = a;
+        n->inputs.push_back(src);
+        n->update();
+        made = std::move(n);
+        return true;
+    }
+    // FirstAxis/SecondAxis/MajorAxis/MinorAxis：过心直线（上游 AlgoAxis：
+    // axisId 0=长轴 1=短轴，法向=特征向量⊥）。MajorAxis=FirstAxis、
+    // MinorAxis=SecondAxis（上游同名别名）。抛物 SecondAxis 未定义
+    if ((cmdLower == "firstaxis" || cmdLower == "majoraxis"
+         || cmdLower == "secondaxis" || cmdLower == "minoraxis")
+        && a.size() == 1) {
+        GeoConic2 *src = dynamic_cast<GeoConic2 *>(lookup(a[0]));
+        if (!src || !src->ok) {
+            lastError = "Axis 仅支持已定义的圆锥曲线";
+            made = nullptr;
+            return true;
+        }
+        const bool major = (cmdLower == "firstaxis" || cmdLower == "majoraxis");
+        if (major && src->kind == 2) {
+            // 抛物长轴=对称轴（过顶点沿轴）
+        } else if (!major && src->kind == 2) {
+            lastError = "SecondAxis 仅支持椭圆/双曲线";
+            made = nullptr;
+            return true;
+        }
+        auto l = std::make_unique<GeoLine>();
+        l->calc = [src, major](GeoLine *g) {
+            if (major) {
+                g->a = -src->uy;
+                g->b = src->ux;
+            } else {
+                g->a = -src->vy;
+                g->b = src->vx;
+            }
+            g->c = g->a * src->cx + g->b * src->cy;
+        };
+        l->cmdName = cmdLower == "firstaxis" || cmdLower == "majoraxis"
+            ? "FirstAxis" : "SecondAxis";
+        l->cmdArgs = a;
+        l->inputs.push_back(src);
+        l->update();
+        made = std::move(l);
+        return true;
+    }
+    // Parameter：抛物焦准距 p（上游 AlgoParabolaParameter；仅抛物）
+    if (cmdLower == "parameter" && a.size() == 1) {
+        GeoConic2 *src = dynamic_cast<GeoConic2 *>(lookup(a[0]));
+        if (!src || !src->ok || src->kind != 2) {
+            lastError = "Parameter 仅支持抛物线";
+            made = nullptr;
+            return true;
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        n->calc = [src]() -> double { return src->p; };
+        n->cmdName = "Parameter";
+        n->cmdArgs = a;
+        n->inputs.push_back(src);
+        n->update();
+        made = std::move(n);
+        return true;
+    }
+    // Polar(P, conic)：P 的极线（上游 GeoConicND.polarLine：matrix·P）。
+    // 系数式（Conic 命令）直用 q；焦点定义式按缓存矩阵（椭圆/双曲
+    // M=R diag(±1/a²,1/b²) Rᵀ；抛物经典式 yy0=2p(x+x0) 变换）
+    if (cmdLower == "polar" && a.size() == 2) {
+        CmdPt ppArg;
+        if (!cmdPointArg(a[0], ppArg)) {
+            lastError = "Polar 需要点（标签或字面量）: " + a[0];
+            made = nullptr;
+            return true;
+        }
+        GeoPoint *pp = ppArg.ref;
+        GeoConic2 *src = dynamic_cast<GeoConic2 *>(lookup(a[1]));
+        if ((ppArg.ref == nullptr && !ppArg.lit) || !src || !src->ok) {
+            lastError = "Polar 需要已定义点与圆锥曲线";
+            made = nullptr;
+            return true;
+        }
+        auto l = std::make_unique<GeoLine>();
+        l->calc = [ppArg, src](GeoLine *g) {
+            const double px = ppArg.lit ? ppArg.x
+                : (ppArg.ref ? ppArg.ref->x : 0);
+            const double py = ppArg.lit ? ppArg.y
+                : (ppArg.ref ? ppArg.ref->y : 0);
+            if (src->genMode == 1) {
+                // 上游 polarLine：polar = matrix·P（齐次，上游 ax+by+c=0
+                // 口径）——转我方 ax+by=c：c 取负
+                g->a = src->q[0] * px + src->q[3] * py + src->q[4];
+                g->b = src->q[3] * px + src->q[1] * py + src->q[5];
+                g->c = -(src->q[4] * px + src->q[5] * py + src->q[2]);
+                return;
+            }
+            if (src->kind == 2) {
+                // 抛物（顶点 V、轴 û、p）：经典式 y'y0=2p(x'+x0) 变换
+                const double dx = px - src->cx, dy = py - src->cy;
+                const double y0 = dx * src->vx + dy * src->vy;   // 局部 y0
+                const double x0 = dx * src->ux + dy * src->uy;   // 局部 x0
+                // 局部极线：y0·y' − 2p·x' − 2p·x0 = 0
+                // 世界法向 n = R·(−2p, y0)，n·X = n·V + 2p·x0
+                g->a = -2 * src->p * src->ux + y0 * src->vx;
+                g->b = -2 * src->p * src->uy + y0 * src->vy;
+                g->c = g->a * src->cx + g->b * src->cy + 2 * src->p * x0;
+                return;
+            }
+            // 椭圆/双曲/圆：极线法向 n = R·D·(Rᵀ·d)，d = P−C；局部式
+            //（D d̂）·y' = 1 → n·X = n·C + 1（双曲 D 对角负）
+            const double sx = src->kind == 1 ? -1.0 : 1.0;
+            const double m11 = sx / (src->a * src->a);
+            const double m22 = 1.0 / (src->b * src->b);
+            const double dx = px - src->cx, dy = py - src->cy;
+            const double du = dx * src->ux + dy * src->uy;   // d·û
+            const double dv = dx * src->vx + dy * src->vy;   // d·v̂
+            const double nx = m11 * du * src->ux + m22 * dv * src->vx;
+            const double ny = m11 * du * src->uy + m22 * dv * src->vy;
+            g->a = nx;
+            g->b = ny;
+            g->c = nx * src->cx + ny * src->cy + 1.0;
+        };
+        l->cmdName = "Polar";
+        l->cmdArgs = a;
+        if (pp) l->inputs.push_back(pp);
+        l->inputs.push_back(src);
+        l->update();
+        made = std::move(l);
+        return true;
+    }
+    // ConjugateDiameter(g, c) / Diameter(g, c)：线 g 方向的共轭直径
+    //（过心方向 M⁻¹·v——上游 GeoConicND.diameterLine 口径）
+    if ((cmdLower == "conjugatediameter" || cmdLower == "diameter")
+        && a.size() == 2) {
+        GeoLine *gline = dynamic_cast<GeoLine *>(lookup(a[0]));
+        GeoConic2 *src = dynamic_cast<GeoConic2 *>(lookup(a[1]));
+        if (!gline || !src || !src->ok) {
+            lastError = "共轭直径需要直线与已定义圆锥曲线";
+            made = nullptr;
+            return true;
+        }
+        const double dvx = -gline->b, dvy = gline->a;   // 线方向
+        auto l = std::make_unique<GeoLine>();
+        l->calc = [gline, src, dvx, dvy](GeoLine *out) {
+            if (src->genMode == 1) {
+                // M⁻¹·v（3×3 齐次矩阵求逆作用于方向）
+                const double &A0 = src->q[0], &A1 = src->q[1], &A2 = src->q[2];
+                const double &A3 = src->q[3], &A4 = src->q[4], &A5 = src->q[5];
+                // M = [[A0,A3,A4],[A3,A1,A5],[A4,A5,A2]] 对称；方向齐次
+                // M⁻¹·v（v 第三分量 0）：n0=adj(0,0)·vx+adj(0,1)·vy，
+                // n1=adj(1,0)·vx+adj(1,1)·vy（adj 余子式，无 /det——方向只需比例）
+                const double a00 = A1 * A2 - A5 * A5;
+                const double a01 = A5 * A4 - A3 * A2;   // adj(0,1)
+                const double a11 = A0 * A2 - A4 * A4;   // adj(1,1)
+                if (fabs(a00) < 1e-300 && fabs(a01) < 1e-300 && fabs(a11) < 1e-300) {
+                    out->a = 0; out->b = 0; out->c = 0; return;
+                }
+                const double vx2 = a00 * dvx + a01 * dvy;
+                const double vy2 = a01 * dvx + a11 * dvy;
+                out->a = -vy2;
+                out->b = vx2;
+                out->c = out->a * src->cx + out->b * src->cy;
+                return;
+            }
+            if (src->kind == 2) {
+                // 抛物共轭直径：方向 = 极线法向类推（上游 diameterLine
+                // 抛物支 M 奇异——简化为轴平行方向过心）
+                out->a = -src->uy;
+                out->b = src->ux;
+                out->c = out->a * src->cx + out->b * src->cy;
+                return;
+            }
+            const double sx = src->kind == 1 ? -1.0 : 1.0;
+            const double m11 = sx / (src->a * src->a);
+            const double m22 = 1.0 / (src->b * src->b);
+            // M⁻¹ = R diag(1/m11, 1/m22) Rᵀ
+            const double i11 = 1.0 / m11, i22 = 1.0 / m22;
+            const double w1 = i11 * src->ux * dvx + i22 * src->vx * dvy;
+            const double w2 = i11 * src->ux * dvy - i22 * src->vx * dvx;
+            const double vx2 = w1 * src->ux - w2 * src->uy;
+            const double vy2 = w1 * src->uy + w2 * src->ux;
+            out->a = -vy2;
+            out->b = vx2;
+            out->c = -(out->a * src->cx + out->b * src->cy);
+        };
+        l->cmdName = cmdLower == "conjugatediameter" ? "ConjugateDiameter"
+            : "Diameter";
+        l->cmdArgs = a;
+        l->inputs.push_back(gline);
+        l->inputs.push_back(src);
+        l->update();
+        made = std::move(l);
+        return true;
+    }
+    // 161包 GGB对齐第四批：Are* 关系判定族（上游 CmdAreParallel/…/CmdAreEqual
+    // 口径）——输出 GeoBoolean 对象（1.0.6.5 布尔基建兑现）。数值口径
+    // true=1/false=0，代数区 boolean 行分组
+    if ((cmdLower == "areparallel" || cmdLower == "areperpendicular"
+         || cmdLower == "arecollinear" || cmdLower == "areconcyclic"
+         || cmdLower == "areconcurrent" || cmdLower == "arecongruent"
+         || cmdLower == "areequal")
+        && (a.size() == 2 || a.size() == 3 || a.size() == 4)) {
+        auto mkBoolObj = [&](double v) {
+            auto b = std::make_unique<GeoBoolean>();
+            b->value = v != 0.0 ? 1.0 : 0.0;
+            b->isFree = false;
+            b->cmdName = cmdLower;
+            b->cmdArgs = a;
+            return b;
+        };
+        double result = 0.0;
+        bool ok = true;
+        std::string errTxt;
+        if (cmdLower == "areparallel" || cmdLower == "areperpendicular") {
+            GeoElement *ga = lookup(a[0]);
+            GeoElement *gb = lookup(a[1]);
+            double t1x, t1y, t2x, t2y;
+            if (!ga || !gb || !RelationDir(ga, t1x, t1y)
+                || !RelationDir(gb, t2x, t2y)) {
+                ok = false;
+                errTxt = std::string(cmdLower == "areparallel"
+                                            ? "AreParallel" : "ArePerpendicular")
+                    + " 需要两条线类对象";
+            } else {
+                const double cross = t1x * t2y - t1y * t2x;
+                const double dot = t1x * t2x + t1y * t2y;
+                const double n1 = sqrt(t1x * t1x + t1y * t1y);
+                const double n2 = sqrt(t2x * t2x + t2y * t2y);
+                if (n1 < 1e-12 || n2 < 1e-12) {
+                    ok = false;
+                    errTxt = "零方向对象无法判定";
+                } else {
+                    const double cN = fabs(cross) / (n1 * n2);
+                    const double dN = fabs(dot) / (n1 * n2);
+                    result = (cmdLower == "areparallel")
+                        ? (cN < 1e-9 ? 1.0 : 0.0)
+                        : (dN < 1e-9 ? 1.0 : 0.0);
+                }
+            }
+        } else if (cmdLower == "arecollinear") {
+            GeoPoint *p1 = lookupPoint(a[0]);
+            GeoPoint *p2 = lookupPoint(a[1]);
+            GeoPoint *p3 = lookupPoint(a[2]);
+            if (!p1 || !p2 || !p3) {
+                ok = false;
+                errTxt = "AreCollinear 需要三个点";
+            } else {
+                const double ux = p2->x - p1->x, uy = p2->y - p1->y;
+                const double vx = p3->x - p1->x, vy = p3->y - p1->y;
+                const double un = sqrt(ux * ux + uy * uy);
+                const double vn = sqrt(vx * vx + vy * vy);
+                if (un < 1e-12 || vn < 1e-12) {
+                    result = 1.0;   // 重合点退化（上游 AlgoAreCollinear 同口径）
+                } else {
+                    result = fabs(ux * vy - uy * vx) / (un * vn) < 1e-9
+                        ? 1.0 : 0.0;
+                }
+            }
+        } else if (cmdLower == "areconcyclic") {
+            GeoPoint *p[4] = {};
+            bool ptsOk = true;
+            for (int i = 0; i < 4; ++i) {
+                p[i] = lookupPoint(a[i]);
+                if (!p[i]) { ptsOk = false; break; }
+            }
+            if (!ptsOk) {
+                ok = false;
+                errTxt = "AreConcyclic 需要四个点";
+            } else {
+                // 四点共圆 ⇔ |A B C D| 行列式（x²+y² x y 1 列）= 0
+                double det[4][4];
+                for (int i = 0; i < 4; ++i) {
+                    det[i][0] = p[i]->x * p[i]->x + p[i]->y * p[i]->y;
+                    det[i][1] = p[i]->x;
+                    det[i][2] = p[i]->y;
+                    det[i][3] = 1;
+                }
+                double d = 0;
+                for (int j = 0; j < 4; ++j) {
+                    double sub[3][3];
+                    for (int r = 1; r < 4; ++r)
+                        for (int c = 0; c < 4; ++c)
+                            if (c < j) sub[r - 1][c] = det[r][c];
+                            else if (c > j) sub[r - 1][c - 1] = det[r][c];
+                    double s = (j & 1) ? -1 : 1;
+                    const double m2 = sub[0][0] * (sub[1][1] * sub[2][2]
+                        - sub[1][2] * sub[2][1])
+                        - sub[0][1] * (sub[1][0] * sub[2][2]
+                        - sub[1][2] * sub[2][0])
+                        + sub[0][2] * (sub[1][0] * sub[2][1]
+                        - sub[1][1] * sub[2][0]);
+                    d += s * det[0][j] * m2;   // 拉普拉斯展开含首行元素
+                }
+                // 行列式尺度归一化（坐标量级无关）
+                double scale = 1;
+                for (int i = 0; i < 4; ++i)
+                    scale *= sqrt(det[i][0] * det[i][0] + 1.0);
+                result = fabs(d) / (scale * scale * scale) < 1e-6 ? 1.0 : 0.0;
+            }
+        } else if (cmdLower == "areconcurrent") {
+            GeoLine *l[3] = {};
+            bool linesOk = true;
+            for (int i = 0; i < 3; ++i) {
+                l[i] = dynamic_cast<GeoLine *>(lookup(a[i]));
+                if (!l[i]) { linesOk = false; break; }
+            }
+            if (!linesOk) {
+                ok = false;
+                errTxt = "AreConcurrent 需要三条直线";
+            } else {
+                // g1∩g2 求交点，检验 g3 过点（行列式法：三点共线 ⇔
+                // 交点满足 g3 方程）
+                const double d12 = l[0]->a * l[1]->b - l[0]->b * l[1]->a;
+                if (fabs(d12) < 1e-12) {
+                    // g1∥g2：退化为 g1 与 g3 是否平行同线（上游容差口径）
+                    const double d13 = l[0]->a * l[2]->b - l[0]->b * l[2]->a;
+                    result = fabs(d13) < 1e-9 ? 1.0 : 0.0;
+                } else {
+                    const double px = (l[0]->b * l[1]->c - l[0]->c * l[1]->b)
+                        / d12;
+                    const double py = (l[0]->c * l[1]->a - l[0]->a * l[1]->c)
+                        / d12;
+                    const double resid = l[2]->a * px + l[2]->b * py + l[2]->c;
+                    const double nl3 = sqrt(l[2]->a * l[2]->a + l[2]->b * l[2]->b);
+                    result = fabs(resid) / (nl3 + 1e-300) < 1e-9 ? 1.0 : 0.0;
+                }
+            }
+        } else if (cmdLower == "arecongruent") {
+            GeoElement *ga = lookup(a[0]);
+            GeoElement *gb = lookup(a[1]);
+            if (!ga || !gb) {
+                ok = false;
+                errTxt = "AreCongruent 需要两个对象";
+            } else {
+                // 线段长度相等 / 角量相等（上游 AlgoAreCongruent 口径）
+                GeoSegment *s1 = dynamic_cast<GeoSegment *>(ga);
+                GeoSegment *s2 = dynamic_cast<GeoSegment *>(gb);
+                if (s1 && s2) {
+                    const double l1 = sqrt((s1->ex2() - s1->ex1()) * (s1->ex2() - s1->ex1())
+                        + (s1->ey2() - s1->ey1()) * (s1->ey2() - s1->ey1()));
+                    const double l2 = sqrt((s2->ex2() - s2->ex1()) * (s2->ex2() - s2->ex1())
+                        + (s2->ey2() - s2->ey1()) * (s2->ey2() - s2->ey1()));
+                    result = fabs(l1 - l2) < 1e-9 ? 1.0 : 0.0;
+                } else {
+                    GeoAngle *c1 = dynamic_cast<GeoAngle *>(ga);
+                    GeoAngle *c2 = dynamic_cast<GeoAngle *>(gb);
+                    if (c1 && c2) {
+                        result = fabs(c1->value - c2->value) < 1e-9 ? 1.0 : 0.0;
+                    } else {
+                        ok = false;
+                        errTxt = "AreCongruent 暂支持线段与角";
+                    }
+                }
+            }
+        } else {   // areequal
+            GeoElement *ga = lookup(a[0]);
+            GeoElement *gb = lookup(a[1]);
+            if (!ga || !gb) {
+                ok = false;
+                errTxt = "AreEqual 需要两个对象";
+            } else if (ga->type() != gb->type()) {
+                result = 0.0;   // 异型不相等（上游 AlgoAreEqual 口径）
+            } else if (ga->type() == GeoType::Numeric) {
+                GeoNumeric *n1 = static_cast<GeoNumeric *>(ga);
+                GeoNumeric *n2 = static_cast<GeoNumeric *>(gb);
+                result = fabs(n1->value - n2->value) < 1e-9 ? 1.0 : 0.0;
+            } else if (ga->type() == GeoType::Point) {
+                GeoPoint *p1 = static_cast<GeoPoint *>(ga);
+                GeoPoint *p2 = static_cast<GeoPoint *>(gb);
+                result = (fabs(p1->x - p2->x) < 1e-9
+                          && fabs(p1->y - p2->y) < 1e-9) ? 1.0 : 0.0;
+            } else if (ga->type() == GeoType::Line) {
+                GeoLine *l1 = static_cast<GeoLine *>(ga);
+                GeoLine *l2 = static_cast<GeoLine *>(gb);
+                const double n1 = sqrt(l1->a * l1->a + l1->b * l1->b);
+                const double n2 = sqrt(l2->a * l2->a + l2->b * l2->b);
+                if (n1 < 1e-12 || n2 < 1e-12) {
+                    ok = false;
+                    errTxt = "零系数直线";
+                } else {
+                    // 同向（叉积≈0）+ l1 上一点满足 l2 方程（比例同 c）
+                    const double cross = l1->a * l2->b - l1->b * l2->a;
+                    const double px = -l1->b, py = l1->a;   // l1 上任一点
+                    const double resid = l2->a * px + l2->b * py + l2->c;
+                    result = (fabs(cross) / (n1 * n2) < 1e-9
+                             && fabs(resid) / n2 < 1e-9) ? 1.0 : 0.0;
+                }
+            } else {
+                ok = false;
+                errTxt = "AreEqual 暂支持数值/点/直线";
+            }
+        }
+        if (!ok) {
+            lastError = errTxt;
+            made = nullptr;
+            return true;
+        }
+        auto b = mkBoolObj(result);
+        for (const std::string &s : a) {
+            GeoElement *in = lookup(s);
+            if (in) b->inputs.push_back(in);
+        }
+        b->update();
+        made = std::move(b);
+        return true;
+    }
     // 1.2.0.3 Asymptote(h[, n])：双曲线两渐近线（方向 sgn·a·û + b·v̂ 过中心，
     // sgn=±1；法向 = ⊥方向）。未命名 → 两线多输出（Intersect 口径，第二条
     // cmdIndex=1 重放带序号）；命名 → 第一条；带序号 n → 第 n 条。非双曲线/

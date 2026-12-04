@@ -349,7 +349,17 @@ bool IsCommandCallName(const std::string &n)
         "dimension", "matrixrank", "keepif",
         "random", "randombetween", "randomuniform", "randomnormal",
         // 160包 GGB 对齐第三批（防劫持 + 嵌套实参实化）
-        "spline", "beziercurve"
+        "spline", "beziercurve",
+        // 161包 GGB 对齐第四批（防劫持 + 嵌套实参实化）
+        "conic", "countif",
+        "center", "focus", "directrix", "vertex",
+        "eccentricity", "lineareccentricity",
+        "semimajoraxislength", "semiminoraxislength",
+        "firstaxislength", "secondaxislength",
+        "firstaxis", "majoraxis", "secondaxis", "minoraxis",
+        "parameter", "polar", "conjugatediameter", "diameter",
+        "areparallel", "areperpendicular", "arecollinear", "areconcyclic",
+        "areconcurrent", "arecongruent", "areequal"
     };
     std::string low;
     low.reserve(n.size());
