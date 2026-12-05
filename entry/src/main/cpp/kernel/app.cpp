@@ -2040,10 +2040,13 @@ bool Kernel::inputImpl(const std::string &srcRaw)
         // f(x)= 这类左部已在 hasAssign 处理，rhs 不含 "(x)" 前缀；
         // "(x)" 检查避开引号区（Text("(x)") 的文本内容）。149包：实参区
         // 内的 "(x)"（ComplexRoots(sin(x)) 类）不再整体拦进表达式路径——
-        // 仅命令名区/引号前置豁免，实参交各命令分支自 parse
+        // 仅命令名区/引号前置豁免，实参交各命令分支自 parse。158包修复：
+        // qx==pOpen（首参恰为裸 x 的 名(x) 形）此前被 > 误拦进表达式路径
+        //（Shuffle(x)/Roots(x)/Mode(x) 报「对象不存在」），定义头已由
+        // hasAssign 前置处理，命令名区一并放行
         size_t qx = rhs.find("(x)");
         size_t q1 = rhs.find('"');
-        if (cmdIsName && (qx == std::string::npos || qx > pOpen
+        if (cmdIsName && (qx == std::string::npos || qx >= pOpen
             || (q1 != std::string::npos && q1 < qx))) {
             std::string args = rhs.substr(pOpen + 1, rhs.size() - pOpen - 2);
             if (tryCommand(ToLower(cmd), args, name, made)) {
@@ -8091,7 +8094,8 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
             made = nullptr;
             return true;
         }
-        double startAt = 0;
+        double startAt = 1;   // 默认从首元素起（1 起索引口径；0 会致
+                              // from=−1 触发未找到守卫恒 NaN，16003 回归暴露）
         if (a.size() == 3) {
             if (!numArg(a[2], startAt) || startAt < 1) {
                 lastError = "IndexOf 起始索引须为 ≥1 的数";
@@ -14039,7 +14043,8 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
     // TableText({{…},{…}}) → "行\n列\t"；FractionText(a/b 或 {a,b,…}) →
     // \frac{a}{b}（列表两两配对）；FormulaText(表达式或对象) → $…$ LaTeX 段；
     // ContinuedFraction(列表或数值) → 连分数文本；Split("串", 分隔符) →
-    // 多个无名文本（extras_ 发多产物）。
+    // 单 GeoList 文本列表（158包修复：收敛为单列表产物对齐 AlgoSplit，
+    // 原 extras_ 多发无名文本拿不到赋值名且不序列化）
     if (cmdLower == "tabletext" && a.size() == 1
         && a[0].size() >= 2 && a[0].front() == '{' && a[0].back() == '}') {
         bool litM = false;
@@ -14238,18 +14243,15 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
             parts.push_back(body.substr(start, p - start));
             start = p + sep.size();
         }
-        for (const std::string &p : parts) {
-            auto t = std::make_unique<GeoText>();
-            t->cmdName = "Split";
-            t->text = p;
-            t->update();
-            extras_.push_back(std::move(t));
-        }
-        // 多发产物在 tryCommand 内直接入库（input() 对 made=nullptr
-        // 无错误会提前 return，跳过 inputImpl 尾部 flushExtras）
-        flushExtras();
-        made = nullptr;
-        lastError.clear();
+        // 158包修复（上游 AlgoSplit 口径收敛）：Split 返回单个 GeoList
+        //（文本列表，元素=拆分串），赋值名落列表本身——原 extras_ 多发
+        // 无名文本既拿不到赋值名也不序列化（往返 44→42 缺口根因）
+        auto out = std::make_unique<GeoList>();
+        out->cmdName = "Split";
+        out->cmdArgs = a;
+        out->textParts = std::move(parts);
+        out->update();
+        made = std::move(out);
         return true;
     }
     // Element(M, i, j)（1.0.7.6 二维寻址）：矩阵第 i 行 j 列元素 → 数值
@@ -14337,6 +14339,33 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
             }
             p->update();
             made = std::move(p);
+            return true;
+        }
+        // 文本列表（Split 产物 textParts 容器）元素访问：Element/First/Last →
+        // GeoText 产物（上游 Element({"a","b"},2)="b" 口径）。159包修复：§158
+        // Split 收敛单列表后 values 为空，数值路径恒 NAN/越界
+        if (!L->textParts.empty() && L->values.empty()) {
+            auto t = std::make_unique<GeoText>();
+            t->cmdName = ggbName;
+            t->cmdArgs = a;
+            GeoList *src = L;
+            if (lit) {
+                const size_t i = isLast ? src->textParts.size()
+                               : (indexed ? k0 : 1);
+                if (i >= 1 && i <= src->textParts.size())
+                    t->text = src->textParts[i - 1];
+            } else {
+                t->calc = [src, k0, indexed, isLast](GeoText *g) {
+                    if (src->textParts.empty()) return;
+                    const size_t i = isLast ? src->textParts.size()
+                                   : (indexed ? k0 : 1);
+                    if (i < 1 || i > src->textParts.size()) return;
+                    g->text = src->textParts[i - 1];
+                };
+                t->inputs = { L };
+            }
+            t->update();
+            made = std::move(t);
             return true;
         }
         auto n = std::make_unique<GeoNumeric>();
@@ -14503,10 +14532,16 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         n->cmdName = "Length";
         n->cmdArgs = { a[0] };
         n->cmd = "Length(" + a[0] + ")";
+        // 文本列表（Split 产物 textParts 容器）→ 元素个数（上游 Length({"a","b"})=2
+        // 口径；159包修复：§158 Split 收敛单列表后 values 空，此前恒 0）
         if (lit) {
-            n->value = (double)src->values.size();
+            n->value = (double)(src->values.empty() && !src->textParts.empty()
+                        ? src->textParts.size() : src->values.size());
         } else {
-            n->calc = [src]() { return (double)src->values.size(); };
+            n->calc = [src]() {
+                return (double)(src->values.empty() && !src->textParts.empty()
+                        ? src->textParts.size() : src->values.size());
+            };
             n->update();
             n->inputs = { L };
         }

@@ -676,6 +676,17 @@ std::string GeoList::valueText() const
         if (points.size() > 10) s += ", …";
         return s + "}";
     }
+    // 1.5.10 修复包 Split 文本列表：{"a", "b", "c"}（GGB 文本列表口径；
+    // 必须先于 values.empty()——文本列表 values 恒空）
+    if (!textParts.empty()) {
+        std::string s = "{";
+        for (size_t i = 0; i < textParts.size() && i < 10; ++i) {
+            if (i > 0) s += ", ";
+            s += "\"" + textParts[i] + "\"";
+        }
+        if (textParts.size() > 10) s += ", …";
+        return s + "}";
+    }
     if (values.empty()) return "{}";
     // 1.5.7 Solve 符号解：{x=−2, x=2}（GGB 官方口径；solveVar 由 Solve
     // 命令写入，重定义/深拷随迁）

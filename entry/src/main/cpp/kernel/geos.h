@@ -533,6 +533,11 @@ public:
     // 自动重建，cmdArgs 存原命令）
     std::string solveVar;
 
+    // 1.5.10 修复包 Split 文本列表（上游 AlgoSplit 口径：Split(text, sep)
+    // 返回单个 GeoList，元素是拆分出的文本串）。普通数值列表 values 空，
+    // 渲染 {"a", "b", "c"}；命令重放经 cmdArgs 重建
+    std::vector<std::string> textParts;
+
     // 嵌套/矩阵/依随列表的深拷贝（CopyState 重定义保位用；calc 闭包可拷，
     // 捕获的外部依赖指针由 inputs 注册保证不悬垂；ownSubs 递归深拷，
     // subs 指针按 ownSubs 位次重建——字面子指向拷贝后的新对象）
@@ -565,6 +570,7 @@ public:
         }
         subPos = s.subPos;
         solveVar = s.solveVar;   // 1.5.7 Solve 符号解变量随深拷
+        textParts = s.textParts; // 1.5.10 Split 文本列表随深拷
     }
 
     void update() override { if (calc) calc(this); }
