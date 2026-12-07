@@ -207,6 +207,103 @@ size_t ScriptRunEnd(const std::string &s, size_t from, size_t to)
     return j;
 }
 
+// 1.5.9 √/∛ 字面根号判定（字节级）：√ U+221A=E2 88 9A、∛ U+221B=E2 88 9B
+bool RootAt(const std::string &s, size_t i)
+{
+    return i + 2 < s.size() && (unsigned char)s[i] == 0xE2
+        && (unsigned char)s[i + 1] == 0x88
+        && ((unsigned char)s[i + 2] == 0x9A || (unsigned char)s[i + 2] == 0x9B);
+}
+
+// 字面根号（下标 pos）的操作数末（不含）：括号组整体 / 数字串 / 标识符
+//（已知函数名+括号组整体）/ 希腊字母；无操作数返回 pos+3（根号后）。与
+// 内核 parsePrimary 的 √ 操作数口径逐条对齐（显示与求值同界）
+size_t RootOperandEnd(const std::string &s, size_t pos, size_t to)
+{
+    size_t j = pos + 3;
+    if (j >= to || j >= s.size()) return j;
+    if (s[j] == '(') {
+        const size_t m = MatchParen(s, j, to);
+        return m == std::string::npos ? j : m + 1;
+    }
+    if (isdigit((unsigned char)s[j])) {
+        while (j < to && j < s.size()
+               && (isdigit((unsigned char)s[j]) || s[j] == '.')) {
+            ++j;
+        }
+        return j;
+    }
+    if (isalpha((unsigned char)s[j])) {
+        const size_t k = j;
+        while (j < to && j < s.size()
+               && (isalnum((unsigned char)s[j]) || s[j] == '_')) {
+            ++j;
+        }
+        if (j < to && j < s.size() && s[j] == '(' && KnownFn(s, k, j)) {
+            const size_t m = MatchParen(s, j, to);
+            if (m != std::string::npos) return m + 1;
+        }
+        return j;
+    }
+    if (GreekAtRaw(s, j)) return j + 2;
+    if (RootAt(s, j)) return RootOperandEnd(s, j, to);   // 嵌套根号 √√x
+    return pos + 3;
+}
+
+// 1.5.9 LaTeX 矩阵：s[i]=='{' 起的矩形嵌套列表字面量 {{a,b},{c,d}}（各行
+// 单元数相等、单元为标量——不含花括号/引号；空白容差，内核 valueText
+// 行间逗号带空格）→ 返回匹配 '}' 下标；非矩形/非矩阵返回 npos。上游
+// GeoList.toValueString 的 LaTeX 口径即 2D 矩阵排版
+size_t MatrixLitEnd(const std::string &s, size_t i, size_t to)
+{
+    if (i >= to || i >= s.size() || s[i] != '{') return std::string::npos;
+    size_t p = i + 1;
+    int rows = 0, cols = -1;
+    while (p < to) {
+        while (p < to && (s[p] == ',' || isspace((unsigned char)s[p]))) ++p;
+        if (p < to && s[p] == '}') break;
+        if (p >= to || s[p] != '{') return std::string::npos;
+        const size_t re = s.find('}', p);
+        if (re == std::string::npos || re >= to) return std::string::npos;
+        int cells = 0;
+        bool hasCell = false;
+        for (size_t q = p + 1; q < re; ++q) {
+            const char c = s[q];
+            if (c == '{' || c == '"' || c == '(' || c == ')') {
+                return std::string::npos;   // 单元非标量（嵌套/文本/点元组）
+            }
+            if (c == ',') {
+                ++cells;
+                hasCell = false;
+                continue;
+            }
+            if (!isspace((unsigned char)c)) hasCell = true;
+        }
+        if (hasCell) ++cells;
+        if (cells == 0) return std::string::npos;
+        if (cols < 0) cols = cells;
+        else if (cols != cells) return std::string::npos;
+        ++rows;
+        p = re + 1;
+    }
+    if (rows < 1 || cols < 1 || p >= to || s[p] != '}') {
+        return std::string::npos;
+    }
+    return p;
+}
+
+// 矩阵字面量须在「因子起点」才按矩阵排：串首 / = ( , 运算符之后（定义列
+// M={{…}}、值列串首）；标识符紧邻（x{{…}} 并列乘法等）与非 ASCII 字节前
+// 维持字面花括号——嵌套列表里的子矩阵不单独成阵
+bool MatrixFactorStart(const std::string &s, size_t i, size_t from)
+{
+    if (i == from) return true;
+    const unsigned char p = (unsigned char)s[i - 1];
+    return p == '=' || p == '(' || p == ',' || p == '+' || p == '-'
+        || p == '*' || p == '/' || p == '^' || p == '<' || p == '>'
+        || p == '_' || p == '|';
+}
+
 // 两参入口（显示链路+宿主回归）：不插探针，全串转换
 std::string LinearToLatexCaret(const std::string &s, bool &identity,
                                size_t from, size_t to, size_t markerAt,
@@ -234,6 +331,7 @@ std::string LinearToLatexCaret(const std::string &s, bool &identity,
     // loop-top 位——因子只可能起于跨度首/运算符后）
     std::vector<size_t> outLen(to + 1, std::string::npos);
     size_t i = from;
+    int litBrace = 0;   // 本跨度内未成阵的字面花括号嵌套深度（矩阵判定用）
     while (i < to) {
         outLen[i] = out.size();
         if (i == markerAt && !caretDone) {
@@ -1011,7 +1109,17 @@ std::string LinearToLatexCaret(const std::string &s, bool &identity,
         // 转（outLen 记账），跨度内嵌套模板/分式递归全转换
         if (s[i] == '/' && depth < 32) {
             size_t ns = i;
+            size_t fe = i;   // 最近一次吸收的因子末（不含）——根号回吸收判据用
             while (ns > from) {
+                const size_t oldNs = ns;
+                // 1.5.9 字面根号是单因子：已吸收的上一因子恰为左邻根号的
+                // 操作数时一并吸收根号本体（√2/3=(√2)/3、√(x+1)/2 内核左结合
+                // 同界；嵌套根号逐层重复判定）
+                if (ns >= from + 3 && fe > ns && RootAt(s, ns - 3)
+                    && RootOperandEnd(s, ns - 3, to) == fe) {
+                    ns -= 3;
+                    continue;
+                }
                 const unsigned char c = (unsigned char)s[ns - 1];
                 if (c == ')') {
                     int dep2 = 0;
@@ -1027,15 +1135,18 @@ std::string LinearToLatexCaret(const std::string &s, bool &identity,
                     if (!found) break;
                     ns = k;
                     while (ns > from && isalpha((unsigned char)s[ns - 1])) --ns;
+                    fe = oldNs;
                     continue;
                 }
                 if (isalnum(c)) {
                     while (ns > from && isalnum((unsigned char)s[ns - 1])) --ns;
+                    fe = oldNs;
                     continue;
                 }
                 if (ns >= from + 2 && (GreekAtRaw(s, ns - 2) || DegreeAt(s, ns - 2)
                                        || TimesAt(s, ns - 2))) {
                     ns -= 2;
+                    fe = oldNs;
                     continue;
                 }
                 if (c == '^' || c == '_' || c == '/') { --ns; continue; }
@@ -1063,6 +1174,13 @@ std::string LinearToLatexCaret(const std::string &s, bool &identity,
                 } else if (GreekAtRaw(s, de) || DegreeAt(s, de)) {
                     de += 2;
                     hasDen = true;
+                } else if (RootAt(s, de)) {
+                    // 1.5.9 分母=字面根号操作数整体（a/√2、a/∛(x+1)）
+                    const size_t re = RootOperandEnd(s, de, to);
+                    if (re > de + 3) {
+                        de = re;
+                        hasDen = true;
+                    }
                 }
                 if (hasDen) {
                     // 脚本链 ^/_（后随一个原子：组/字母数字/希腊）
@@ -1144,6 +1262,42 @@ std::string LinearToLatexCaret(const std::string &s, bool &identity,
                 identity = false;
                 i += 2;
                 if (i < s.size() && CmdNeedsSpace(s[i])) out += ' ';
+                continue;
+            }
+        }
+        // 1.5.9 √/∛ 字面根号贴 \sqrt{} 语义（§31 六十三包⑤清单「√/∛ 字面符」
+        // 收尾；此前 E2 88 9A 未入表走字面放行——引擎 Noto 回退字形无上划线）：
+        // 操作数=括号组/数字/标识符（已知函数名+括号组整体）/希腊字母，与
+        // 内核 parsePrimary 同界；→ \sqrt{…}/\sqrt[3]{…}。无操作数（√+、串
+        // 尾）字面放行；光标落根号内走 Root 探针，空括号出灰块
+        if (RootAt(s, i) && depth < 32) {
+            const bool cube = (unsigned char)s[i + 2] == 0x9B;
+            const size_t cs = i + 3;
+            const size_t ce = RootOperandEnd(s, i, to);
+            if (ce > cs) {
+                out += cube ? "\\sqrt[3]{" : "\\sqrt{";
+                if (cs < to && s[cs] == '(') {
+                    const size_t m = ce - 1;
+                    const size_t inner = cs + 1;
+                    if (m == inner) {
+                        if (markerAt == inner && !caretDone) {
+                            out += kCaretMarkerRoot;
+                            caretDone = true;
+                        }
+                        out += kPlaceholder;
+                    } else {
+                        out += LinearToLatexCaret(s, identity, inner, m,
+                                                  markerAt, caretDone,
+                                                  kCaretMarkerRoot, depth + 1);
+                    }
+                } else {
+                    out += LinearToLatexCaret(s, identity, cs, ce, markerAt,
+                                              caretDone, kCaretMarkerRoot,
+                                              depth + 1);
+                }
+                out += "}";
+                identity = false;
+                i = ce;
                 continue;
             }
         }
@@ -1258,6 +1412,57 @@ std::string LinearToLatexCaret(const std::string &s, bool &identity,
                 continue;
             }
         }
+        // 1.5.9 LaTeX 矩阵：矩形嵌套列表字面量 {{a,b},{c,d}} → \begin{pmatrix}
+        // a & b \\ c & d\end{pmatrix}（上游 GeoList 值串 LaTeX 口径；代数区
+        // 矩阵对象值列/定义列 2D 排版，行高由 ArkTS 按行数自适应）。单元递归
+        // 转换（负号/分式/根号照常），光标探针落单元内；非矩形（{1,{2,3}}、
+        // 三层张量）不命中走下方字面花括号转义，呈现不变
+        if (s[i] == '{' && depth < 32 && litBrace == 0
+            && MatrixFactorStart(s, i, from)) {
+            const size_t m = MatrixLitEnd(s, i, to);
+            if (m != std::string::npos) {
+                out += "\\begin{pmatrix}";
+                size_t p = i + 1;
+                bool firstRow = true;
+                while (p < m) {
+                    const size_t rb = s.find('{', p);
+                    if (rb == std::string::npos || rb > m) break;
+                    const size_t re = s.find('}', rb);
+                    if (re == std::string::npos || re > m) break;
+                    if (!firstRow) out += "\\\\ ";   // 行界与 Matrix 模板同形
+                    size_t cs = rb + 1;
+                    bool firstCell = true;
+                    for (;;) {
+                        const size_t cc = s.find(',', cs);
+                        const bool lastCell = (cc == std::string::npos || cc > re);
+                        size_t ce = lastCell ? re : cc;
+                        // 单元两端空白不计（值串行内逗号带空格 "{{1, 2}}"）
+                        while (cs < ce && isspace((unsigned char)s[cs])) ++cs;
+                        while (ce > cs && isspace((unsigned char)s[ce - 1])) --ce;
+                        if (!firstCell) out += " & ";
+                        if (ce == cs) {
+                            if (markerAt == cs && !caretDone) {
+                                out += marker;
+                                caretDone = true;
+                            }
+                        } else {
+                            out += LinearToLatexCaret(s, identity, cs, ce,
+                                                      markerAt, caretDone,
+                                                      marker, depth + 1);
+                        }
+                        firstCell = false;
+                        if (lastCell) break;
+                        cs = cc + 1;
+                    }
+                    firstRow = false;
+                    p = re + 1;
+                }
+                out += "\\end{pmatrix}";
+                identity = false;
+                i = m + 1;
+                continue;
+            }
+        }
         // LaTeX 特殊字符转义（五十八包）：identity 放行后这些字符若原样
         // 进排版引擎会改变语义（% 注释吞行、# & $ 宏参数/对齐/数学模式切
         // 换、{} 分组），转义后按字面渲染
@@ -1266,6 +1471,13 @@ std::string LinearToLatexCaret(const std::string &s, bool &identity,
             out += '\\';
             out += s[i];
             identity = false;
+            // 1.5.9：字面花括号层记账——未成阵的嵌套列表（三层张量等）内部
+            // 的子矩阵不单独成阵（呈现维持行串）
+            if (s[i] == '{') {
+                ++litBrace;
+            } else if (s[i] == '}') {
+                litBrace = litBrace > 0 ? litBrace - 1 : 0;
+            }
             ++i;
             continue;
         }

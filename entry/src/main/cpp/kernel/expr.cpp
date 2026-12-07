@@ -781,6 +781,20 @@ bool Tokenize(const std::string &s, std::vector<Tok> &out, std::string &err)
                 i += 3;
                 continue;
             }
+            // √（U+221A）/ ∛（U+221B）字面根号 → 专用 Name 令牌，parsePrimary
+            // 特判贴 sqrt()/cbrt() 语义（1.5.9；上游线性美化形态 √(x)、输入
+            // 框 √ 键建 sqrt 模板同义——系统键盘/粘贴输入的字面根号可求值）
+            if ((unsigned char)c == 0xE2 && i + 2 < s.size()
+                && (unsigned char)s[i + 1] == 0x88
+                && ((unsigned char)s[i + 2] == 0x9A
+                    || (unsigned char)s[i + 2] == 0x9B)) {
+                Tok t;
+                t.k = Tok::K::Name;
+                t.name = (unsigned char)s[i + 2] == 0x9A ? "√" : "∛";
+                out.push_back(std::move(t));
+                i += 3;
+                continue;
+            }
         }
         if (strchr("+-*/^(),!%", c) != nullptr) {
             Tok t;
@@ -1086,6 +1100,32 @@ private:
         if (t.k == Tok::K::Name) {
             std::string name = t.name;
             ++pos_;
+            // 1.5.9 √/∛ 字面根号（贴 sqrt()/cbrt() 语义）：√(expr) 括号组整体
+            // 为被开方数；√2/√x 紧随单个原子（数字/标识符/π/函数调用/嵌套
+            // 根号）为被开方数——√2x=(√2)x、√x^2=(√x)²，与 GGB 输入框根号
+            // 模板「括号显式界定」口径一致；无操作数报错
+            if (name == "√" || name == "∛") {
+                const char *rfn = name == "√" ? "sqrt" : "cbrt";
+                std::vector<std::unique_ptr<Expr::Node>> rargs;
+                if (peek().k == Tok::K::Op && peek().op == '(') {
+                    ++pos_;
+                    auto rn = parseExpr();
+                    if (!rn) return nullptr;
+                    if (!eatOp(')')) {
+                        err = "缺少右括号";
+                        return nullptr;
+                    }
+                    rargs.push_back(std::move(rn));
+                } else if (peek().k == Tok::K::Num || peek().k == Tok::K::Name) {
+                    auto ra = parsePrimary();
+                    if (!ra) return nullptr;
+                    rargs.push_back(std::move(ra));
+                } else {
+                    err = name + " 后缺少被开方数（如 " + name + "(x+1) 或 " + name + "2）";
+                    return nullptr;
+                }
+                return mkCall(rfn, std::move(rargs));
+            }
             if (peek().k == Tok::K::Op && peek().op == '(') {
                 ++pos_;
                 // If(条件, 则[, 否则])（1.0.6.4 条件层）：表达式级三元，置于

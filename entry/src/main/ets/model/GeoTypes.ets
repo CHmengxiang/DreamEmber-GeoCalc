@@ -81,7 +81,11 @@ export function parseAlgebra(raw: string): AlgebraEntry[] {
     if (parts.length < 4) {
       continue;
     }
-    const e: AlgebraEntry = new AlgebraEntry(parts[0], parts[1], parts[2], parts[3]);
+    // 1.5.9 冒烟修复（一百九十九包）：内核侧值/定义列把真实换行转义为
+    // &#10;/&#13;（行协议按 \n 分行，官方多行文本此前会截断丢行），此处还原
+    const value = parts[2].split('&#10;').join('\n').split('&#13;').join('\r');
+    const def = parts[3].split('&#10;').join('\n').split('&#13;').join('\r');
+    const e: AlgebraEntry = new AlgebraEntry(parts[0], parts[1], value, def);
     if (parts.length >= 5) {
       e.vis = parts[4];    // 可见性（实/空心按钮）
     }

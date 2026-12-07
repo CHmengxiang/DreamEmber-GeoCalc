@@ -130,7 +130,8 @@
 // 内修）。
 import dreamemberKernel from 'libdreamember.so';
 import { inputMethod } from '@kit.IMEKit';
-import { ratexLayoutLatex, ratexDrawItem, RATEX_FONT_SCALE } from './RatexView';
+import { ratexLayoutLatex, ratexDrawItem, RATEX_FONT_SCALE,
+  RatexLayoutResult } from './RatexView';
 import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
 import { common } from '@kit.AbilityKit';
 import { image } from '@kit.ImageKit';
@@ -537,6 +538,10 @@ export struct CanvasView {
   @StorageProp('evt.insertImage') @Watch('onInsertImageEvt') private insertImageTick: number = 0;
   private imageCache: Map<string, image.PixelMap> = new Map();
   private nextImgNum: number = 1;
+  // 1.5.9 富文本：画布 LaTeX 文本排版单槽缓存（同一帧里选中底衬与正文先后
+  // 排版同一串，第二次直接命中，免重复原生排版）
+  private latexLayKey: string = '\u0000';
+  private latexLayRes: RatexLayoutResult | null = null;
   // 173包 自定义工具宏（Index ☰ 菜单触发）：列表数据经 AppStorage 桥接
   @StorageProp('evt.customTools') @Watch('onCustomToolsEvt') private customToolsTick: number = 0;
   @StorageLink('customTools.list') private customToolsList: string = '';
@@ -804,8 +809,13 @@ export struct CanvasView {
       const lw = parseFloat(parts[2]);
       let text = '';
       let coordsStr = parts[3];
-      if (op === 't' || op === 'g') {
-        text = parts[3];
+      if (op === 't' || op === 'g' || op === 'w') {
+        // 1.5.9 冒烟修复（一百九十九包）：'w'（TextHalo）同携文本字段，
+        // 此前漏读 → 底衬指令解析恒空转（text.length===0 即 break）。
+        // 传输层 \n/\r 转义为 &#10;/&#13;（kernel_napi AppendEsc），此处
+        // 还原成真实换行后 drawTextMixed/drawLatexHalo 才能逐行排版。
+        text = parts[3].split('&#10;').join('\n')
+          .split('&#13;').join('\r');
         coordsStr = parts.length > 4 ? parts[4] : '';
       }
       const nums: number[] = [];
@@ -871,19 +881,32 @@ export struct CanvasView {
           break;
         case 't':
           if (text.length > 0 && nums.length >= 2) {
-            this.drawTextMixed(text, nums[0], nums[1], color);
+            // 1.5.9 富文本帧协议：pts 尾随 [style 位, 字号倍率×100]（旧帧无）
+            const st = nums.length >= 3 ? Math.round(nums[2]) : 0;
+            const sc = nums.length >= 4 ? nums[3] / 100 : 1;
+            this.drawTextMixed(text, nums[0], nums[1], color, st, sc);
           }
           break;
-        case 'w':
-          // 文本选中底衬：同位描边（线宽即底衬宽度）
-          if (text.length > 0 && nums.length >= 2) {
+        case 'w': {
+          // 文本选中底衬：同位描边（线宽即底衬宽度）。1.5.9 富文本：整串
+          // LaTeX 文本与 $…$ 混排文本描边会把 LaTeX 源码/定界符画出来——
+          // 改按排版盒画圆角底衬（排版失败回退形按纯文本量宽）
+          if (text.length === 0 || nums.length < 2) {
+            break;
+          }
+          const stW = nums.length >= 3 ? Math.round(nums[2]) : 0;
+          const scW = nums.length >= 4 ? nums[3] / 100 : 1;
+          if ((stW & 1) !== 0 || text.indexOf('$') >= 0 || text.indexOf('\n') >= 0) {
+            this.drawLatexHalo(text, nums[0], nums[1], color, Math.round(14 * this.uiScale * scW));
+          } else {
             this.ctx.strokeStyle = color;
             this.ctx.lineWidth = lw;
             this.ctx.lineJoin = 'round';
-            this.ctx.font = `${Math.round(14 * this.uiScale)}px sans-serif`;
+            this.ctx.font = this.plainFont(Math.round(14 * this.uiScale * scW), stW);
             this.ctx.strokeText(text, nums[0], nums[1]);
           }
           break;
+        }
         case 'a':
           // 圆弧（角度对象 / 158包 扇形·弧·半圆）：cx,cy,r,start,end = 5 值
           if (nums.length >= 5) {
@@ -946,16 +969,19 @@ export struct CanvasView {
   // 159包 混排文本绘制：$…$ 片段走 RaTeX 排版（KaTeX 字形轮廓，MathField
   // 同链路），其余字面量 fillText；基线对齐——公式盒顶 = 基线 − ascent。
   // $ 不配对（段数偶数）整串按原文回退；单段排版失败也按原文回退，不报错
-  private drawTextMixed(text: string, x: number, y: number, color: string): void {
-    const fs = Math.round(14 * this.uiScale);
+  // 1.5.9 富文本扩展：style 位 1=整串 LaTeX 文本（上游 isLaTeX，正文无 $…$
+  // 定界；顶层 \\ 与 \n 均换行）、2=粗体、4=斜体（纯文本段）；scale=字号
+  // 倍率（上游 <font sizeM>）；\n 多行逐行绘制。返回本行宽（px）
+  private drawLineMixed(text: string, x: number, y: number, color: string,
+    fs: number, style: number): number {
     const parts = text.split('$');
     if (parts.length === 1 || parts.length % 2 === 0) {
       this.ctx.fillStyle = color;
-      this.ctx.font = `${fs}px sans-serif`;
+      this.ctx.font = this.plainFont(fs, style);
       this.ctx.fillText(text, x, y);
-      return;
+      return this.ctx.measureText(text).width;
     }
-    this.ctx.font = `${fs}px sans-serif`;
+    this.ctx.font = this.plainFont(fs, style);
     let pen = x;
     for (let i = 0; i < parts.length; ++i) {
       const seg = parts[i];
@@ -967,7 +993,7 @@ export struct CanvasView {
         }
         continue;
       }
-      const lay = ratexLayoutLatex(seg, color);
+      const lay = this.latexLayoutCached(seg, color);
       if (lay === null || lay.items.length === 0) {
         this.ctx.fillStyle = color;
         const raw = '$' + seg + '$';
@@ -981,6 +1007,182 @@ export struct CanvasView {
         ratexDrawItem(this.ctx, it, scalePx, top, color, pen);
       }
       pen += lay.widthEm * scalePx;
+    }
+    return pen - x;
+  }
+
+  // 纯文本段字体串：粗体/斜体按上游 <font style>；无样式时与旧串全等
+  private plainFont(fs: number, style: number): string {
+    return (style & 4) !== 0 && (style & 2) !== 0 ? `bold italic ${fs}px sans-serif`
+      : (style & 2) !== 0 ? `bold ${fs}px sans-serif`
+      : (style & 4) !== 0 ? `italic ${fs}px sans-serif`
+      : `${fs}px sans-serif`;
+  }
+
+  // 整串 LaTeX 文本的行切分：顶层 \\（花括号/\begin…\end 环境之外——环境
+  // 内的 \\ 是矩阵/对齐行界不动）与换行符均为换行；\\[6pt] 可选间距吃掉
+  private splitLatexLines(src: string): string[] {
+    const out: string[] = [];
+    let cur = '';
+    let brace = 0;
+    let env = 0;
+    for (let i = 0; i < src.length; i++) {
+      const c = src.charAt(i);
+      if (c === '\n') {
+        out.push(cur);
+        cur = '';
+        continue;
+      }
+      if (c === '\\') {
+        const n = i + 1 < src.length ? src.charAt(i + 1) : '';
+        if (n === '\\' && brace === 0 && env === 0) {
+          out.push(cur);
+          cur = '';
+          if (i + 2 < src.length && src.charAt(i + 2) === '[') {
+            const cl = src.indexOf(']', i + 3);
+            i = cl > 0 ? cl : i + 1;
+          } else {
+            ++i;
+          }
+          continue;
+        }
+        if (n === 'b' && src.startsWith('\\begin', i)) {
+          ++env;
+          cur += '\\begin';
+          i += 5;
+          continue;
+        }
+        if (n === 'e' && src.startsWith('\\end', i)) {
+          env = env > 0 ? env - 1 : 0;
+          cur += '\\end';
+          i += 3;
+          continue;
+        }
+        // 其余命令整体带过（\textbf、\{ 等不计花括号）
+        cur += n.length > 0 ? c + n : c;
+        if (n.length > 0) {
+          ++i;
+        }
+        continue;
+      }
+      if (c === '{') {
+        ++brace;
+      } else if (c === '}') {
+        brace = brace > 0 ? brace - 1 : 0;
+      }
+      cur += c;
+    }
+    out.push(cur);
+    return out;
+  }
+
+  private latexLayoutCached(latex: string, color: string): RatexLayoutResult | null {
+    const key = color + '\u0002' + latex;
+    if (key === this.latexLayKey) {
+      return this.latexLayRes;
+    }
+    const lay = ratexLayoutLatex(latex, color);
+    this.latexLayKey = key;
+    this.latexLayRes = lay;
+    return lay;
+  }
+
+  // 整串 LaTeX 文本逐行排版；任一非空行排版失败返回 null（调用方回退混排）。
+  // 空行给空白盒占位（保持行距）
+  private latexTextLines(text: string, color: string): RatexLayoutResult[] | null {
+    const lines = this.splitLatexLines(text);
+    const lays: RatexLayoutResult[] = [];
+    for (const line of lines) {
+      if (line.trim().length === 0) {
+        const blank = new RatexLayoutResult();
+        blank.heightEm = 0.7;
+        lays.push(blank);
+        continue;
+      }
+      const lay = this.latexLayoutCached(line, color);
+      if (lay === null || lay.items.length === 0) {
+        return null;
+      }
+      lays.push(lay);
+    }
+    return lays;
+  }
+
+  private latexLinePitch(lay: RatexLayoutResult, scalePx: number, fs: number): number {
+    return (lay.heightEm + lay.depthEm) * scalePx + fs * 0.45;
+  }
+
+  private drawLatexText(lays: RatexLayoutResult[], x: number, y: number,
+    color: string, fs: number): void {
+    const scalePx = fs * RATEX_FONT_SCALE;
+    let top = y - lays[0].heightEm * scalePx;
+    for (const lay of lays) {
+      for (const it of lay.items) {
+        ratexDrawItem(this.ctx, it, scalePx, top, color, x);
+      }
+      top += this.latexLinePitch(lay, scalePx, fs);
+    }
+  }
+
+  // 圆角矩形填充（选中底衬用）
+  private fillRoundRect(x: number, y: number, w: number, h: number, r: number): void {
+    if (w <= 0 || h <= 0) {
+      return;
+    }
+    const rr = Math.min(r, w / 2, h / 2);
+    this.ctx.beginPath();
+    this.ctx.moveTo(x + rr, y);
+    this.ctx.arcTo(x + w, y, x + w, y + h, rr);
+    this.ctx.arcTo(x + w, y + h, x, y + h, rr);
+    this.ctx.arcTo(x, y + h, x, y, rr);
+    this.ctx.arcTo(x, y, x + w, y, rr);
+    this.ctx.closePath();
+    this.ctx.fill();
+  }
+
+  // LaTeX 文本选中底衬：按逐行排版盒画圆角底衬（原文描边会把 LaTeX 源码
+  // 画出来）；排版失败回退形按纯文本量宽
+  private drawLatexHalo(text: string, x: number, y: number, color: string, fs: number): void {
+    const scalePx = fs * RATEX_FONT_SCALE;
+    const pad = 3 * this.uiScale;
+    const lays = this.latexTextLines(text, color);
+    this.ctx.fillStyle = color;
+    if (lays !== null) {
+      let top = y - lays[0].heightEm * scalePx;
+      for (const lay of lays) {
+        const h = Math.max(fs, (lay.heightEm + lay.depthEm) * scalePx);
+        this.fillRoundRect(x - pad, top - pad * 0.5, lay.widthEm * scalePx + pad * 2,
+          h + pad, 6 * this.uiScale);
+        top += this.latexLinePitch(lay, scalePx, fs);
+      }
+      return;
+    }
+    this.ctx.font = this.plainFont(fs, 0);
+    let top = y - fs * 0.85;
+    for (const line of text.split('\n')) {
+      const w = this.ctx.measureText(line.replace(/\$/g, '')).width;
+      this.fillRoundRect(x - pad, top - pad * 0.5, w + pad * 2, fs * 1.1 + pad, 6 * this.uiScale);
+      top += fs * 1.35;
+    }
+  }
+
+  // 画布文本入口（帧协议 't'）：整串 LaTeX 文本排版成功即整串排版，否则
+  // 走 $…$ 混排/纯文本；多行（\n）逐行绘制，行距 1.35×字号
+  private drawTextMixed(text: string, x: number, y: number, color: string,
+    style: number = 0, scale: number = 1): void {
+    const fs = Math.round(14 * this.uiScale * scale);
+    this.ctx.font = this.plainFont(fs, style);
+    if ((style & 1) !== 0) {
+      const lays = this.latexTextLines(text, color);
+      if (lays !== null) {
+        this.drawLatexText(lays, x, y, color, fs);
+        return;
+      }
+    }
+    let ly = y;
+    for (const line of text.split('\n')) {
+      this.drawLineMixed(line, x, ly, color, fs, style);
+      ly += Math.round(fs * 1.35);
     }
   }
 
@@ -1944,7 +2146,7 @@ export struct CanvasView {
     .padding({
       left: 14, right: 14, top: 12,
       // 1.5.6 华为审核：导航条避让下限 28vp（折叠设备实测可能 <28）
-      bottom: 12 + Math.max(this.navPadVp, 28)
+      bottom: 12 + Math.max(this.navPadVp, this.avoidFloorVp)
     })
     .backgroundColor(Theme.drawer(this.dark))
     .borderRadius({ topLeft: 14, topRight: 14 })
@@ -2753,6 +2955,9 @@ export struct CanvasView {
   // navBottomVp 铺满后归 0（EntryAbility 维护），本组件只读
   @StorageProp('ui.statusTopVp') statusTopVp: number = 0;
   @StorageProp('ui.navPadVp') navPadVp: number = 0;
+  // 1.5.9 底部避让下限（EntryAbility 维护：手机/平板 28，2in1/PC 桌面 0——
+  // 桌面窗口无导航条悬浮，原 max(navPadVp, 28) 下限是多余留白）
+  @StorageProp('ui.avoidFloorVp') avoidFloorVp: number = 28;
   private tableKbHooks: MathKbHooks | null = null;
   // 页面总高（vp，根 onAreaChange 维护）：键盘避让实测基准。四十三包：
   // @Watch 兼作 ⌨ 切回自带的第二挂行条件——kbH 归零可能是 IME 隐藏动画
@@ -5039,7 +5244,7 @@ export struct CanvasView {
           .width('100%')
           .backgroundColor(Theme.panel(this.dark))
           // 1.5.6 华为审核：导航条避让下限 28vp
-          .padding({ bottom: Math.max(this.navPadVp, 28) })
+          .padding({ bottom: Math.max(this.navPadVp, this.avoidFloorVp) })
           .opacity(this.toolAskKind === '' ? 1 : 0)
         }
         .width('100%')

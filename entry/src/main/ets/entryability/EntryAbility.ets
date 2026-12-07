@@ -20,6 +20,13 @@ export default class EntryAbility extends UIAbility {
     this.restoreInputMethod();
     // 同步系统/应用色深给 ArkUI 组件树（'ui.dark'）
     this.syncColorMode();
+    // 1.5.9 2in1/PC 免顶底避让：桌面形态（deviceInfo.deviceType 为 2in1；pc
+    // 为防御性同义取值——API 26 枚举 DeviceTypes 仅 TYPE_2IN1）窗口是系统
+    // 标题栏的自由窗口，无状态栏/导航条悬浮遮挡内容。手机/平板的「状态栏
+    // 避让下限 28vp」与「导航条避让下限 max(navPadVp, 28)」在桌面上是两条
+    // 多余留白——桌面跳过。'ui.avoidFloorVp' 为底部下限单一真源（CanvasView
+    // 两处 / Index 三处消费）；'ui.desktop' 供日志与调试核对
+    this.detectDesktop();
     // 记录设备形态信息：deviceTypes=device 下 app 无法从系统直接拿到 phone/tablet 标签，
     // 用 screen density/width 与 marketName 辅助判定 UI 布局，若异常可在 hilog 中核对。
     try {
@@ -37,6 +44,22 @@ export default class EntryAbility extends UIAbility {
       hilog.error(DOMAIN, 'testTag', 'initializeWebEngine failed. Cause: %{public}s', JSON.stringify(err));
     }
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onCreate');
+  }
+
+  // 1.5.9 桌面形态判定（2in1/PC）：deviceType 小写比对 2in1 / pc。读取异常
+  // 一律按非桌面处理（维持 28vp 避让——手机/平板审核口径的保守默认）
+  private detectDesktop(): void {
+    let desktop = false;
+    let dt = '';
+    try {
+      dt = deviceInfo.deviceType.toLowerCase();
+      desktop = dt === '2in1' || dt === 'pc';
+    } catch (err) {
+      hilog.warn(DOMAIN, 'testTag', 'deviceType read failed, keep avoidance. %{public}s', JSON.stringify(err));
+    }
+    AppStorage.setOrCreate('ui.desktop', desktop);
+    AppStorage.setOrCreate('ui.avoidFloorVp', desktop ? 0 : 28);
+    hilog.info(DOMAIN, 'testTag', 'deviceType=%{public}s desktop=%{public}s', dt, desktop);
   }
 
   // 恢复持久化的外观设置（0=跟随系统 1=浅色 2=深色，Index 设置页写入）
@@ -155,10 +178,12 @@ export default class EntryAbility extends UIAbility {
         hilog.warn(DOMAIN, 'testTag', 'statusBar query failed. %{public}s', JSON.stringify(err));
       }
       AppStorage.setOrCreate('ui.navPadVp', navVp);
+      const desktop = AppStorage.get<boolean>('ui.desktop') === true;
       mainWin.setWindowLayoutFullScreen(true).then(() => {
         // 1.5.6 华为审核：折叠设备状态栏高度可能 <28vp（审核硬指标），取
-        // max(查询值, 28) 兜底——现代设备状态栏均 ≥28vp，不会误伤
-        AppStorage.setOrCreate('ui.statusTopVp', Math.max(statusVp, 28));
+        // max(查询值, 28) 兜底——现代设备状态栏均 ≥28vp，不会误伤。
+        // 1.5.9 桌面形态（2in1/PC）无状态栏悬浮，跳过 28vp 下限只取查询值
+        AppStorage.setOrCreate('ui.statusTopVp', desktop ? statusVp : Math.max(statusVp, 28));
         AppStorage.setOrCreate('ui.navBottomVp', 0);
         this.applySystemBarTheme();
       }).catch((_e: BusinessError) => {

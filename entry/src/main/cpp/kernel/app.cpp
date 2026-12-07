@@ -55,6 +55,10 @@ std::string XmlEsc(const std::string &s)
         case '>': o += "&gt;"; break;
         case '&': o += "&amp;"; break;
         case '"': o += "&quot;"; break;
+        // 1.5.9：换行按数字字符引用写（上游同形）——属性值里的裸换行会被
+        // 严格 XML 解析器（官方 App）归一成空格，多行文本官方打开即丢行
+        case '\n': o += "&#10;"; break;
+        case '\r': o += "&#13;"; break;
         default: o.push_back(c);
         }
     }
@@ -79,6 +83,49 @@ std::string XmlUnesc(const std::string &s)
         if (s.compare(i, 4, "&lt;") == 0) { o.push_back('<'); i += 4; }
         else if (s.compare(i, 4, "&gt;") == 0) { o.push_back('>'); i += 4; }
         else if (s.compare(i, 6, "&quot;") == 0) { o.push_back('"'); i += 6; }
+        // 1.5.9：数字字符引用 &#10;（换行）/&#x3B1;（α）与 &apos;——官方多行
+        // 文本的换行以 &#10; 存属性值，此前原样留在正文显示成字面 &#10;
+        else if (s.compare(i, 2, "&#") == 0) {
+            size_t q = i + 2;
+            const bool hex = q < s.size() && (s[q] == 'x' || s[q] == 'X');
+            if (hex) ++q;
+            const size_t d0 = q;
+            unsigned long cp = 0;
+            for (; q < s.size(); ++q) {
+                const char c = s[q];
+                int dv = -1;
+                if (c >= '0' && c <= '9') dv = c - '0';
+                else if (hex && c >= 'a' && c <= 'f') dv = c - 'a' + 10;
+                else if (hex && c >= 'A' && c <= 'F') dv = c - 'A' + 10;
+                if (dv < 0) break;
+                cp = cp * (hex ? 16UL : 10UL) + (unsigned long)dv;
+                if (cp > 0x10FFFF) break;
+            }
+            const bool valid = q > d0 && q < s.size() && s[q] == ';'
+                && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF);
+            if (!valid) {
+                o.push_back(s[i++]);
+                continue;
+            }
+            // 码点 → UTF-8
+            if (cp < 0x80) {
+                o.push_back((char)cp);
+            } else if (cp < 0x800) {
+                o.push_back((char)(0xC0 | (cp >> 6)));
+                o.push_back((char)(0x80 | (cp & 0x3F)));
+            } else if (cp < 0x10000) {
+                o.push_back((char)(0xE0 | (cp >> 12)));
+                o.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+                o.push_back((char)(0x80 | (cp & 0x3F)));
+            } else {
+                o.push_back((char)(0xF0 | (cp >> 18)));
+                o.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+                o.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+                o.push_back((char)(0x80 | (cp & 0x3F)));
+            }
+            i = q + 1;
+        }
+        else if (s.compare(i, 6, "&apos;") == 0) { o.push_back('\''); i += 6; }
         else if (s.compare(i, 5, "&amp;") == 0) { o.push_back('&'); i += 5; }
         else o.push_back(s[i++]);
     }
@@ -1542,6 +1589,41 @@ static std::string ReplaceIdent(const std::string &src, const std::string &from,
         ++i;
     }
     return out;
+}
+
+// 1.5.9 ①Limit 三参：表达式是否含整标识符 id（ReplaceIdent 同款词边界扫描）
+static bool HasIdent(const std::string &src, const std::string &id)
+{
+    for (size_t i = 0; i < src.size();) {
+        if (IsGreekAt(src, i) || isalpha((unsigned char)src[i]) || src[i] == '_') {
+            size_t j = i;
+            while (j < src.size()) {
+                if (IsGreekAt(src, j)) { j += 2; continue; }
+                if (isalnum((unsigned char)src[j]) || src[j] == '_') { ++j; continue; }
+                break;
+            }
+            if (src.compare(i, j - i, id) == 0) return true;
+            i = j;
+            continue;
+        }
+        ++i;
+    }
+    return false;
+}
+
+// 1.5.9 ①Limit 三参：单标识符判定（字母/希腊字母开头，后接字母数字下划线/希腊）
+static bool IsIdentName(const std::string &s)
+{
+    if (s.empty() || !(isalpha((unsigned char)s[0]) || IsGreekAt(s, 0) || s[0] == '_')) {
+        return false;
+    }
+    size_t q = isalpha((unsigned char)s[0]) ? 1 : (s[0] == '_' ? 1 : 2);
+    while (q < s.size()) {
+        if (IsGreekAt(s, q)) { q += 2; continue; }
+        if (isalnum((unsigned char)s[q]) || s[q] == '_') { ++q; continue; }
+        return false;
+    }
+    return true;
 }
 
 // 1.5.5 嵌套列表的（纯静态）子字面量构建：矩阵 {{…}} / 扁平 {…} / 递归
@@ -13703,11 +13785,58 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
     // TurningPoint/InflectionPoint：区间扫描导数/二阶导变号 + 二分细化
     // → 点列表。IntegralBetween=∫(f−g)。CompleteSquare 配方法 → 文本。
     // LeftSide/RightSide("左=右")：方程两侧拆分。
+    // 1.5.9 ①三参形式归一（§159 观察项①收编）：Limit(表达式, 变量, 值)——
+    // 上游 AlgoLimit 三参签名（Limit(1/t, t, 0)）；变量 ≠ x 时表达式整标识
+    // 符替换成 x 后走下方同一采样口径，首参为已定义函数对象（Limit(f,x,1)）
+    // 等价两参。cmdArgs/定义串存三参原文（重放保用户变量名）；表达式同时
+    // 含 x 与指定变量拒收（替换会把 x 一并吃掉改值）
+    std::vector<std::string> limShown;
+    if ((cmdLower == "limit" || cmdLower == "limitabove"
+         || cmdLower == "limitbelow") && a.size() == 3) {
+        const std::string var = Trim(a[1]);
+        if (!IsIdentName(var)) {
+            lastError = "极限变量须为单个变量名: " + a[1];
+            made = nullptr;
+            return true;
+        }
+        // 原文先存（归一前的表达式与变量名——XML 重放据此还原用户变量；
+        // 首版误在替换后存副本，写出 a0="1/x" a1="t" 往返错位）
+        limShown = a;
+        if (var != "x" && var != "X"
+            && dynamic_cast<GeoFunction *>(lookup(a[0])) == nullptr) {
+            if (HasIdent(a[0], "x") || HasIdent(a[0], "X")) {
+                lastError = "表达式同时含 x 与变量 " + var + "（请改用其他变量名）";
+                made = nullptr;
+                return true;
+            }
+            a[0] = ReplaceIdent(a[0], var, "x");
+        }
+        a.erase(a.begin() + 1);
+    }
     if ((cmdLower == "limit" || cmdLower == "limitabove"
          || cmdLower == "limitbelow") && a.size() == 2) {
+        // 三参常表达式（Limit(5, t, 2)）：极限值即常数值
+        if (!limShown.empty()) {
+            Expr cExpr;
+            std::string cErr;
+            if (cExpr.parse(a[0], cErr) && !cExpr.containsX()) {
+                const double cv = cExpr.eval(0.0);
+                if (std::isfinite(cv)) {
+                    auto cn = std::make_unique<GeoNumeric>();
+                    cn->isFree = false;
+                    cn->cmdName = cmdLower == "limitabove" ? "LimitAbove"
+                        : cmdLower == "limitbelow" ? "LimitBelow" : "Limit";
+                    cn->cmdArgs = limShown;
+                    cn->value = cv;
+                    cn->update();
+                    made = std::move(cn);
+                    return true;
+                }
+            }
+        }
         GeoFunction *f = resolveFunctionArg(a[0]);
         if (!f) {
-            lastError = "Limit 需要（函数, x0）";
+            lastError = "Limit 需要（函数, x0）或（表达式, 变量, 值）";
             made = nullptr;
             return true;
         }
@@ -13724,8 +13853,11 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         GeoFunction *src = f;
         const double x00 = x0;
         n->cmdName = above ? "LimitAbove" : below ? "LimitBelow" : "Limit";
-        n->cmdArgs = a;
-        n->cmd = n->cmdName + "(" + a[0] + ", " + a[1] + ")";
+        n->cmdArgs = limShown.empty() ? a : limShown;
+        n->cmd = limShown.empty()
+            ? n->cmdName + "(" + a[0] + ", " + a[1] + ")"
+            : n->cmdName + "(" + limShown[0] + ", " + limShown[1] + ", "
+                + limShown[2] + ")";
         n->calc = [src, x00, above, below]() {
             // h 收缩采样：单侧只取一侧；双侧要求两侧一致（震荡/发散 → NaN）
             double prev = NAN, cur = NAN;
@@ -19739,6 +19871,31 @@ void Kernel::algebraRows(std::vector<AlgebraRow> &out) const
         }
         r.value = g->valueText();
         r.definition = g->definitionText();
+        // 1.5.9 冒烟修复（一百九十九包）：行协议按 \n 分行——多行文本
+        // （官方 &#10;）的真实换行会把一行从中间截断，解析端丢弃碎片
+        // （实锤：text5 代数行丢失、「标签 text5 已存在」但列表无行）。
+        // 值/定义列传输层统一转义，GeoTypes.ets parseAlgebra 还原。
+        {
+            std::string *fields[2] = { &r.value, &r.definition };
+            for (std::string *f : fields) {
+                if (f->find('\n') == std::string::npos
+                    && f->find('\r') == std::string::npos) {
+                    continue;
+                }
+                std::string out;
+                out.reserve(f->size() + 12);
+                for (char ch : *f) {
+                    if (ch == '\n') {
+                        out += "&#10;";
+                    } else if (ch == '\r') {
+                        out += "&#13;";
+                    } else {
+                        out.push_back(ch);
+                    }
+                }
+                *f = out;
+            }
+        }
         r.visible = g->visible;
         r.selected = g->selected;
         if (g->type() == GeoType::Function) {
@@ -21715,7 +21872,10 @@ GeoElement *Kernel::pickObject(double px, double py)
             // 文本拾取：锚点像素附近的方形区域（宽≈字号×字符数，考虑 fillText 基线）
             GeoText *tx = static_cast<GeoText *>(g);
             const double cx = view.px(tx->x), cy = view.py(tx->y);
-            const double tw = 14.0 * view.uiScale * 0.6 * (double)tx->text.size();
+            // 1.5.9 富文本：字号倍率计入拾取宽
+            const double fsc = (tx->fontScale > 0.1 && tx->fontScale <= 10.0)
+                ? tx->fontScale : 1.0;
+            const double tw = 14.0 * view.uiScale * 0.6 * (double)tx->text.size() * fsc;
             if (px >= cx - 4 && px <= cx + tw + 4
                 && py >= cy - 16 * view.uiScale && py <= cy + 6 * view.uiScale)
                 d = 0;
@@ -22446,6 +22606,9 @@ static void CopyGeoState(GeoElement *dst, GeoElement *src)
             d->anchor = s->anchor;
             d->segs = s->segs;
             d->refs = s->refs;
+            // 1.5.9 富文本：isLaTeX/字号倍率/粗斜体是对象属性不属定义——
+            // dst 即存活旧对象，不从新建对象拷（新对象恒为默认值，拷过去
+            // 会把样式冲掉），保持旧值即自然保样式
             break;
         }
         // 1.0.8.1 三维对象重定义（同类型就地搬状态）
@@ -25762,16 +25925,24 @@ void Kernel::render(std::vector<DrawCmd> &out)
         case GeoType::Text: {
             GeoText *t = static_cast<GeoText *>(g);
             if (t->is3D) break;   // 1.2.0.10 3D 文本只在 render3D 绘制
+            // 1.5.9 富文本帧协议：Text 指令 pts 尾随 [style 位, 字号倍率×100]
+            //（style：1=整串 LaTeX 排版、2=粗体、4=斜体；旧帧只有 x,y——绘制
+            // 端按 pts 长度判别，向后兼容）
+            const float styleBits = (float)((t->isLaTeX ? 1 : 0)
+                | ((t->fontStyle & 1) ? 2 : 0) | ((t->fontStyle & 2) ? 4 : 0));
+            const float scale100 = (float)std::lround(
+                (t->fontScale > 0.1 && t->fontScale <= 10.0 ? t->fontScale : 1.0) * 100.0);
             DrawCmd d;
             d.op = DrawOp::Text;
             d.color = ObjectColor(t->color, darkTheme);
-            d.pts = { (float)view.px(t->x), (float)view.py(t->y) };
+            d.pts = { (float)view.px(t->x), (float)view.py(t->y), styleBits, scale100 };
             d.text = t->text;
             if (t->selected) {
-                // 选中特效：文本底一圈圆角底色（简单画个更大描边文本）
+                // 选中特效：TextHalo 底衬（纯文本=描边光晕；LaTeX 文本=绘制端
+                // 按排版盒画圆角底衬——原文描边会把 LaTeX 源码画出来）
                 DrawCmd h = d;
+                h.op = DrawOp::TextHalo;
                 h.color = selHalo;
-                h.text = t->text;
                 h.lineWidth = 8.0f * view.uiScale;
                 out.push_back(h);
             }
@@ -29188,9 +29359,45 @@ std::string Kernel::getXml() const
             break;
         }
         case GeoType::Text: {
+            // Text("...", P) 按命令重放。1.5.9 富文本：①依附点接回（官方
+            // <startPoint exp> 读侧补的锚点不在 cmdArgs 里）——单参命令写出时
+            // 补 a1=锚点标签，命令重放即建依附；②无命令的自由字面文本（官方
+            // caption 形读入）按上游独立文本 <expression label exp> 写出，正文
+            // 不丢（此前只写样式节点，回载即跳过）
             GeoText *t = static_cast<GeoText *>(g);
-            AppendCommandXml(o, *t);   // Text("...", P) 按命令重放
+            if (!t->cmdName.empty()) {
+                std::vector<std::string> tArgs = t->cmdArgs;
+                if (t->anchor && tArgs.size() == 1) {
+                    tArgs.push_back(t->anchor->label);
+                }
+                o += "<command name=\"" + XmlEsc(t->cmdName) + "\">\n<input";
+                for (size_t i = 0; i < tArgs.size(); ++i) {
+                    o += " a" + std::to_string(i) + "=\"" + XmlEsc(tArgs[i]) + "\"";
+                }
+                o += "/>\n<output a0=\"" + XmlEsc(t->label) + "\"/>\n</command>\n";
+            } else if (t->segs.empty() && !t->calc) {
+                o += "<expression label=\"" + XmlEsc(t->label) + "\" exp=\""
+                   + XmlEsc("\"" + t->text + "\"") + "\"/>\n";
+            }
             AppendElementHead(o, *t, "text");
+            // 1.5.9 富文本（上游 GeoText.getStyleXML 同位）：<isLaTeX val=
+            // "true"/> + <font serif sizeM size style>（上游仅非默认时写出；
+            // isLaTeX 文本官方恒带 font 段，读侧 sizeM 优先）
+            if (t->isLaTeX) {
+                o += "<isLaTeX val=\"true\"/>\n";
+            }
+            if (t->isLaTeX || t->fontStyle != 0
+                || std::fabs(t->fontScale - 1.0) > 1e-9) {
+                o += "<font serif=\"false\" sizeM=\"" + NumA(t->fontScale)
+                   + "\" size=\"0\" style=\"" + std::to_string(t->fontStyle)
+                   + "\"/>\n";
+            }
+            // 自由文本落点（上游 getXMLLocation 同位）：此前不落盘，命令
+            // Text("…") 重放回默认 (1,1)——读侧 ParseTextStyle 挪回保存位置
+            if (!t->anchor) {
+                o += "<startPoint x=\"" + NumA(t->x) + "\" y=\"" + NumA(t->y)
+                   + "\" z=\"1\"/>\n";
+            }
             o += "</element>\n";
             break;
         }
@@ -29352,9 +29559,61 @@ void Kernel::xmlCommand(const std::string &headTag, const std::string &body, int
     }
 }
 
+// 1.5.9 富文本文本样式读回（上游 ConsElementXMLHandler.handleIsLaTeX /
+// handleTextFont / getXMLLocation 同位）：<isLaTeX val="true"/>（整串 LaTeX
+// 排版）、<font sizeM style>（字号倍率 / 1 粗 2 斜 3 粗斜）、<startPoint x= y=>
+//（无 exp=世界坐标落点——命令/表达式重放后 Text 默认 (1,1)，统一挪回保存
+// 位置；exp=点标签的依附文本接回锚点——重放建立的文本无锚，此处对上）
+static void ParseTextStyle(Kernel &kn, GeoText *tx, const std::string &inner)
+{
+    if (!tx) return;
+    const size_t lp = inner.find("<isLaTeX");
+    if (lp != std::string::npos) {
+        const size_t end = inner.find('>', lp);
+        const std::string t = inner.substr(lp, end == std::string::npos
+            ? std::string::npos : end - lp);
+        tx->isLaTeX = AttrVal(t, "val") == "true";
+    }
+    const size_t fp = inner.find("<font");
+    if (fp != std::string::npos) {
+        const size_t end = inner.find('>', fp);
+        const std::string t = inner.substr(fp, end == std::string::npos
+            ? std::string::npos : end - fp);
+        const double sizeM = AttrNum(t, "sizeM", 1.0);
+        if (sizeM > 0.1 && sizeM <= 10.0) tx->fontScale = sizeM;
+        int st = (int)AttrNum(t, "style", 0.0);
+        tx->fontStyle = (st >= 0 && st <= 3) ? st : 0;
+    }
+    const size_t sp = inner.find("<startPoint");
+    if (sp != std::string::npos) {
+        const size_t end = inner.find('>', sp);
+        const std::string t = inner.substr(sp, end == std::string::npos
+            ? std::string::npos : end - sp);
+        const std::string expLbl = AttrVal(t, "exp");
+        if (!expLbl.empty()) {
+            // exp=点标签：依附点文本（官方 Text("…", A) 同形）——重放建立的
+            // 是无锚文本，此处接回依附点并登记 inputs（级联删除保护）
+            GeoPoint *ap = kn.lookupPoint(expLbl);
+            if (ap && !tx->anchor) {
+                tx->anchor = ap;
+                if (std::find(tx->inputs.begin(), tx->inputs.end(),
+                              static_cast<GeoElement *>(ap)) == tx->inputs.end()) {
+                    tx->inputs.push_back(ap);
+                }
+            }
+        } else if (!tx->anchor) {
+            tx->x = AttrNum(t, "x", tx->x);
+            tx->y = AttrNum(t, "y", tx->y);
+        }
+    }
+}
+
 // 样式应用到既有对象（颜色/线宽/点径/显隐）
 void Kernel::xmlApplyStyle(GeoElement *e, const std::string &inner)
 {
+    // 1.5.9 富文本：文本的 LaTeX 标志/字体/落点随样式节点读回（命令产物
+    // 与 <expression> 重建的官方独立文本都走这里）
+    ParseTextStyle(*this, dynamic_cast<GeoText *>(e), inner);
     // 173包 层序读回（原只写不读；缺节点=0 默认不受影响）
     {
         const size_t ly = inner.find("<layer");
@@ -29645,6 +29904,11 @@ void Kernel::xmlElement(const std::string &type, const std::string &label,
                 content = v;
             }
         }
+        // 1.5.9：caption 值同样可能带引号壳（自产旧版写法）——剥壳再进
+        // Text，否则引号翻成单引号留进正文
+        if (content.size() >= 2 && content.front() == '"' && content.back() == '"') {
+            content = content.substr(1, content.size() - 2);
+        }
         if (content.empty()) {
             // 无 caption/value：依赖文本（startPoint exp 指向定义）暂不支持重建
             ++*skipped;
@@ -29658,18 +29922,8 @@ void Kernel::xmlElement(const std::string &type, const std::string &label,
         }
         if (!input(label + "=Text(\"" + lit + "\")")) { ++*skipped; return; }
         // 上游 <startPoint x= y=>（世界坐标落点）：Text 命令默认 (1,1)，
-        // 重建后挪到保存位置
-        const size_t sp = inner.find("<startPoint");
-        if (sp != std::string::npos) {
-            const size_t spe = inner.find('>', sp);
-            const std::string t = inner.substr(sp, spe == std::string::npos
-                ? std::string::npos : spe - sp);
-            GeoText *tx = dynamic_cast<GeoText *>(lookup(label));
-            if (tx && AttrVal(t, "exp").empty()) {
-                tx->x = AttrNum(t, "x", tx->x);
-                tx->y = AttrNum(t, "y", tx->y);
-            }
-        }
+        // 重建后挪到保存位置；1.5.9 富文本 LaTeX 标志/字体同读
+        ParseTextStyle(*this, dynamic_cast<GeoText *>(lookup(label)), inner);
     } else if (type == "image" && !label.empty()) {
         // 173包 官方互通读侧：官方图片元素 = <file name> 引用 zip 条目 +
         // startPoint(0/1) 左右角点（高度按像素宽高比，本层先用 3:4 估，
@@ -29902,6 +30156,24 @@ bool Kernel::setXml(const std::string &xml, int *skippedOut)
                 rename(madeL, label);
             }
             return lookup(label) != nullptr;
+        }
+        // 1.5.9 富文本：含引号且非纯字面量=依赖文本定义串（官方 LaTeX/动态
+        // 文本 <expression label="t1" exp="&quot;\text{L = }&quot; + a"/>，
+        // 正文可含 '='）——经 Text() 命令重建（字面段+引用段），此前落
+        // label=exp 赋值式解析失败计 skipped。纯字面量维持下方既有路径
+        if (!label.empty() && !textLit && exp.find('"') != std::string::npos) {
+            return input(label + "=Text(" + exp + ")");
+        }
+        // 1.5.9 富文本：带引号的纯字面量含 '='（官方独立文本 "a = b"、
+        // "x^2+y^2=z^2"）——引号壳已界定为文本，下方按「不含 = 才补 label=」
+        // 的赋值式判据不适用；此前落裸 input(exp) 解析失败计 skipped。同经
+        // Text() 命令重建
+        if (!label.empty() && textLit && exp.find('=') != std::string::npos) {
+            std::string lit;
+            for (char ch : exp.substr(1, exp.size() - 2)) {
+                lit += ch == '"' ? '\'' : ch;
+            }
+            return input(label + "=Text(\"" + lit + "\")");
         }
         if (!label.empty() && exp.find('=') == std::string::npos) {
             if (textLit) {

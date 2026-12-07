@@ -595,6 +595,15 @@ public:
     std::vector<GeoElement *> refs;
     // 167包：依随文本（FractionText 列表形式等）——update 末尾重拼
     std::function<void(GeoText *)> calc;
+    // 1.5.9 富文本（上游 GeoText.isLaTeX/font，§104 未实现清单 7「富文本/
+    // LaTeX 文本对象」收尾）：isLaTeX=整串按 LaTeX 排版（官方
+    // <isLaTeX val="true"/>，正文无 $…$ 定界——$…$ 混排是本应用的输入语法，
+    // 两路并存）；fontScale=字号倍率（<font sizeM>）；fontStyle=1 粗体
+    // 2 斜体 3 粗斜体（<font style>，作用于纯文本段）。XML 往返见 getXml/
+    // xmlApplyStyle，帧协议 Text 指令尾随 style 位（kernel_napi AppendCmd）
+    bool isLaTeX = false;
+    double fontScale = 1.0;
+    int fontStyle = 0;
 
     void update() override
     {

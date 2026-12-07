@@ -8,11 +8,14 @@
 import { AlgebraEntry } from '../model/GeoTypes';
 import { Theme } from '../model/Theme';
 import { MathText } from './MathField';
+import { mathFontScale } from './canvasUtil';
 
 @Component
 export struct AlgebraRowView {
   @ObjectLink entry: AlgebraEntry;
   @Prop dark: boolean = false;
+  // 1.5.9 LaTeX 矩阵：行高按矩阵行数自适应时取宽窗公式字号补偿（RatexView 同源）
+  @StorageProp('ui.isWide') private isWide: boolean = false;
   onToggleVis: (label: string, show: boolean) => void = (_l: string, _s: boolean) => {};
   onSelect: (label: string) => void = (_l: string) => {};
   onRename: (label: string, next: string) => void = (_l: string, _n: string) => {};
@@ -61,6 +64,79 @@ export struct AlgebraRowView {
       }
     }
     return false;
+  }
+
+  // 1.5.9 LaTeX 矩阵：值列为矩形嵌套列表字面量（{{1, 2}, {3, 4}}）时值列按
+  // pmatrix 排版（native 转换器），行高须随矩阵行数放大（固定 36 会压邻
+  // 行）。返回矩阵行数，非矩阵 0。判定与转换器 MatrixLitEnd 同口径：花括号
+  // 恰两层、各行单元数相等、单元非空；含截断省略号/三层张量不命中
+  private matrixRows(s: string): number {
+    const t = s.trim();
+    if (!t.startsWith('{{') || !t.endsWith('}}')) {
+      return 0;
+    }
+    let depth = 0;
+    let rows = 0;
+    let cols = -1;
+    let cells = 0;
+    let hasCell = false;
+    for (let i = 0; i < t.length; i++) {
+      const c = t.charAt(i);
+      if (c === '{') {
+        ++depth;
+        if (depth > 2) {
+          return 0;
+        }
+        if (depth === 2) {
+          cells = 0;
+          hasCell = false;
+        }
+      } else if (c === '}') {
+        if (depth === 2) {
+          if (!hasCell) {
+            return 0;
+          }
+          cells++;
+          if (cols < 0) {
+            cols = cells;
+          } else if (cols !== cells) {
+            return 0;
+          }
+          rows++;
+        }
+        --depth;
+        if (depth < 0) {
+          return 0;
+        }
+      } else if (depth === 2) {
+        if (c === ',') {
+          if (!hasCell) {
+            return 0;
+          }
+          cells++;
+          hasCell = false;
+        } else if (c !== ' ') {
+          hasCell = true;
+        }
+      } else if (c !== ' ' && c !== ',') {
+        return 0;   // 行间层（深度 1）只容空白与逗号
+      }
+    }
+    return depth === 0 && rows > 0 && cols > 0 ? rows : 0;
+  }
+
+  // 行高：滑动条行 64；矩阵行按 pmatrix 行距（字号 ×1.1 视觉补偿 ×宽窗
+  // 补偿 ×1.25 行距）+ 上下留白，下限 36；其余 36 不变
+  private rowHeight(): number {
+    if (this.entry.type === 'slider') {
+      return 64;
+    }
+    const rows = this.entry.type === 'list' ? this.matrixRows(this.entry.value) : 0;
+    if (rows <= 0) {
+      return 36;
+    }
+    const fs = 13 * 1.1 * mathFontScale(this.isWide);
+    return Math.max(36, Math.ceil(rows * fs * 1.25 + 14));
   }
 
   private commitRename(): void {
@@ -180,8 +256,11 @@ export struct AlgebraRowView {
         // 十三轮：修改框只由值文本本体触发（原 layoutWeight 拉通整行，
         // 点行其余位置也弹修改框）；空白区点按落回整行 = 仅选中。
         // 第八包：值/定义列公式渲染（x² 上标、√ 上划线、a_n 下标等，⑦）
+        // 1.5.9 冒烟修复：多行文本（官方 &#10;）值列按单行展示（换行收拢
+        // 为空格，行高 36 不变；画布上仍按行排版）
         MathText({
-          raw: this.entry.value,
+          raw: this.entry.type === 'text'
+            ? this.entry.value.split('\n').join(' ') : this.entry.value,
           dark: this.dark,
           fontSize: 13,
           color: Theme.sub(this.dark)
@@ -213,7 +292,7 @@ export struct AlgebraRowView {
         .onClick(() => this.onDelete(this.entry.label))
       }
       .width('100%')
-      .height(this.entry.type === 'slider' ? 64 : 36)
+      .height(this.rowHeight())
       .padding({ left: 12, right: 8 })
 
       // 选中态透明度滑杆（不等式区域 / 多边形 / 角扇形，真机反馈旧版行内

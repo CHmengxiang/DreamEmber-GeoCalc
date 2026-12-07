@@ -1,14 +1,14 @@
 {
   "app": {
-    // 签名材料不入库：入库版签名段清空（本地真实签名配置自行配置或恢复备份）
     "signingConfigs": [],
     "products": [
       {
         "name": "default",
-        "compileSdkVersion": "26.0.0",
-        "targetSdkVersion": "26.0.0",
-        "compatibleSdkVersion": 23,
-        "runtimeOS": "OpenHarmony",
+        "signingConfig": "default",
+        "compileSdkVersion": "26.0.1",
+        "targetSdkVersion": "26.0.1",
+        "compatibleSdkVersion": "6.1.0(23)",
+        "runtimeOS": "HarmonyOS",
         "buildOption": {
           "strictMode": {
             "caseSensitiveCheck": true,
@@ -19,7 +19,7 @@
     ],
     "buildModeSet": [
       {
-        "name": "debug",
+        "name": "debug"
       },
       {
         "name": "release"

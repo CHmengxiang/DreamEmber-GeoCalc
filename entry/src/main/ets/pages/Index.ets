@@ -60,6 +60,8 @@ struct Index {
   // 底部面板（设置/隐私告知）沉入导航条区需底部内边距延色
   @StorageProp('ui.statusTopVp') private statusTopVp: number = 0;
   @StorageProp('ui.navPadVp') private navPadVp: number = 0;
+  // 1.5.9 底部避让下限（手机/平板 28；2in1/PC 桌面 0，EntryAbility 维护）
+  @StorageProp('ui.avoidFloorVp') private avoidFloorVp: number = 28;
   // 反馈②：页面顶栏删除，☰ ↶ ↷ 移至 CanvasStage 画布右上浮层；撤销状态
   // 真源在 CanvasView（@Prop 直传），菜单请求经 CanvasView.onMenuRequest 回调
   // 打开本页抽屉（打开时顺带打点 evt.dismissKb 收键盘）
@@ -429,7 +431,7 @@ struct Index {
         .margin({ top: 20, bottom: 8 })
       }
       .width(this.isWide ? '60%' : '100%')
-      .padding({ left: 20, right: 20, bottom: 28 + Math.max(this.navPadVp, 28) })
+      .padding({ left: 20, right: 20, bottom: 28 + Math.max(this.navPadVp, this.avoidFloorVp) })
       .borderRadius({ topLeft: 16, topRight: 16 })
       .backgroundColor(this.cSurface())
       .alignItems(HorizontalAlign.Start)
@@ -588,11 +590,18 @@ struct Index {
             .fontSize(10)
             .fontColor(this.dark ? '#5F646B' : '#AAAAAA')
             .width('100%')
-            .padding({ left: 20, top: 16, bottom: 20 + Math.max(this.navPadVp, 28) })
+            .padding({ left: 20, top: 16, bottom: 20 + Math.max(this.navPadVp, this.avoidFloorVp) })
             }
           }
           .scrollBar(BarState.Auto)
           .align(Alignment.Top)
+          // 1.5.9 ☰ 侧栏滚动修复（用户反馈：手机上侧栏底部内容缺失）：抽屉
+          // Column 内的 Scroll 此前无高度约束——高度随内容撑开，而它排在
+          // 标题区之下，滚到底时末尾一段仍落在屏幕外（可滚动量按整列高
+          // 算，少滚了标题区那一段）。layoutWeight(1) 让 Scroll 恰占标题区
+          // 以下的剩余高度，内容超出部分可完整滚出；内容不足时照常 wrap，
+          // PC 高窗口无变化。待冒烟在手机布局实测确认
+          .layoutWeight(1)
           .constraintSize({ minWidth: this.isWide ? 360 : 300 })
           .width(this.isWide ? 360 : 300)
         }
@@ -713,7 +722,7 @@ struct Index {
             this.inputMethodRow()
           }
           .width(this.isWide ? '60%' : '100%')
-          .padding({ left: 16, right: 16, top: 14, bottom: 24 + Math.max(this.navPadVp, 28) })
+          .padding({ left: 16, right: 16, top: 14, bottom: 24 + Math.max(this.navPadVp, this.avoidFloorVp) })
           .borderRadius({ topLeft: 16, topRight: 16 })
           .backgroundColor(this.cSurface())
         }

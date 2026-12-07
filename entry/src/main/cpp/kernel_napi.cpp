@@ -74,6 +74,23 @@ std::string NapiToString(napi_env env, napi_value v)
 // 行格式（\n 分隔）：op|color|lineWidth|[text|]x1,y1,...
 // op: c=clear s=segment m=成对短划 p=polyline o=circle f=fillCircle t=text
 //     w=text 描边（选中底衬）
+// 1.5.9 冒烟修复（一百九十九包）：帧协议按 \n 分指令——文本内容里的真实
+// 换行（官方 &#10; 多行文本）会把指令行从中间截断，解析端把碎片当垃圾行
+// 丢弃（实锤：text5 画布不绘）。传输层统一转义 \n/\r → &#10;/&#13;，
+// CanvasView 帧解析处还原后再走 drawTextMixed 逐行排版。
+void AppendEsc(std::string &out, const std::string &s)
+{
+    for (char ch : s) {
+        if (ch == '\n') {
+            out += "&#10;";
+        } else if (ch == '\r') {
+            out += "&#13;";
+        } else {
+            out.push_back(ch);
+        }
+    }
+}
+
 void AppendCmd(std::string &out, const dreamember::DrawCmd &c)
 {
     char op = 'p';
@@ -99,7 +116,7 @@ void AppendCmd(std::string &out, const dreamember::DrawCmd &c)
     out.push_back('|');
     if (c.op == dreamember::DrawOp::Text || c.op == dreamember::DrawOp::TextHalo
         || c.op == dreamember::DrawOp::Image) {
-        out += c.text;
+        AppendEsc(out, c.text);
         out.push_back('|');
     }
     for (size_t i = 0; i < c.pts.size(); ++i) {
