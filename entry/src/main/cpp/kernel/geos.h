@@ -720,6 +720,14 @@ public:
         oz = ez.evalXYResolved(0.0, 0.0, res);
     }
     bool definable() const { return parametric || !body.empty(); }
+    // 1.6.0 曲面网格缓存（render3D 用）：首帧全量采样（21×21 世界坐标，
+    // 表达式求值 441 次），之后指纹（表达式原文 + 参数范围 + 引用值）不变
+    // 即复用——旋转/缩放每帧只做投影与 LOD 抽稀，不再全量重求值。
+    // 网格存世界坐标（相机无关）；投影每帧重做（廉价）。
+    bool meshValid = false;
+    size_t meshFingerprint = 0;             // 指纹（原文+参数域+引用值哈希）
+    int meshN = 0;                     // 采样分辨率 N（W=N+1 网格）
+    std::vector<double> meshWx, meshWy, meshWz;   // 世界坐标采样（NaN=无效）
     void update() override
     {
         if (rangeRefs) {

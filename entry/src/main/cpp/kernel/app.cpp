@@ -26099,6 +26099,55 @@ void CubeClipPlane(double nx, double ny, double nz, double dd,
     }
 }
 
+// 1.6.0 曲面网格缓存：首帧全量采样（表达式求值 441 次），之后指纹
+// （表达式原文 + 参数范围 + 引用值）不变即复用——旋转/缩放每帧只做
+// 投影（纯算术）与 LOD 抽稀，不再全量重求值。网格存世界坐标（相机
+// 无关）；引用值（滑条）变动即指纹变化 → 自动重采。采样参数 N/D 与
+// 调用方网格口径一致（W=N+1）。
+static void EnsureSurfaceMesh(GeoSurface *sf, int N, double D)
+{
+    const int W = N + 1;
+    // 指纹：原文 + 参数域 + 引用值（滑条随动重采的唯一触发口径）
+    size_t fp = std::hash<std::string>{}(sf->src);
+    fp = fp * 1000003u + (sf->parametric ? 1u : 0u);
+    fp = fp * 1000003u + std::hash<double>{}(sf->u0);
+    fp = fp * 1000003u + std::hash<double>{}(sf->u1);
+    fp = fp * 1000003u + std::hash<double>{}(sf->v0);
+    fp = fp * 1000003u + std::hash<double>{}(sf->v1);
+    for (const auto &d : sf->refDeps) {
+        fp = fp * 1000003u + std::hash<std::string>{}(d.first);
+        fp = fp * 1000003u + std::hash<double>{}(d.second->value);
+    }
+    if (sf->meshValid && sf->meshN == N && sf->meshFingerprint == fp) {
+        return;
+    }
+    sf->meshWx.assign((size_t)W * W, NAN);
+    sf->meshWy.assign((size_t)W * W, NAN);
+    sf->meshWz.assign((size_t)W * W, NAN);
+    for (int i = 0; i <= N; ++i) {
+        for (int j = 0; j <= N; ++j) {
+            double wx, wy, wz;
+            if (sf->parametric) {
+                sf->evalUV(sf->u0 + (sf->u1 - sf->u0) * i / N,
+                           sf->v0 + (sf->v1 - sf->v0) * j / N, wx, wy, wz);
+            } else {
+                wx = -D + 2 * D * i / N;
+                wy = -D + 2 * D * j / N;
+                wz = sf->evalAt(wx, wy);
+            }
+            const size_t k = (size_t)i * W + j;
+            if (std::isfinite(wz) && std::isfinite(wx) && std::isfinite(wy)) {
+                sf->meshWx[k] = wx;
+                sf->meshWy[k] = wy;
+                sf->meshWz[k] = wz;
+            }
+        }
+    }
+    sf->meshN = N;
+    sf->meshFingerprint = fp;
+    sf->meshValid = true;
+}
+
 } // namespace
 
 void Kernel::render3D(std::vector<DrawCmd> &out)
@@ -26384,24 +26433,21 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
         const int N = 20;
         const double D = 5.0;
         const int W = N + 1;
+        // 1.6.0：采样走网格缓存（与主绘制同源，投影自缓存世界坐标，
+        // 不再重复表达式求值）；遮挡体保持全 20×20 分辨率
+        EnsureSurfaceMesh(sf, N, D);
+        const double *gx = sf->meshWx.data();
+        const double *gy = sf->meshWy.data();
+        const double *gz = sf->meshWz.data();
         std::vector<double> pxs((size_t)W * W, 0.0), pys((size_t)W * W, 0.0),
                             pds((size_t)W * W, 0.0);
         std::vector<char> oks((size_t)W * W, 0);
         for (int i = 0; i <= N; ++i) {
             for (int j = 0; j <= N; ++j) {
-                double wx, wy, wz;
-                if (sf->parametric) {
-                    sf->evalUV(sf->u0 + (sf->u1 - sf->u0) * i / N,
-                               sf->v0 + (sf->v1 - sf->v0) * j / N, wx, wy, wz);
-                } else {
-                    wx = -D + 2 * D * i / N;
-                    wy = -D + 2 * D * j / N;
-                    wz = sf->evalAt(wx, wy);
-                }
                 const size_t k2 = (size_t)i * W + j;
-                if (std::isfinite(wz) && std::isfinite(wx) && std::isfinite(wy)) {
+                if (!std::isnan(gx[k2])) {
                     double ppx, ppy;
-                    pds[k2] = proj(wx, wy, wz, ppx, ppy);
+                    pds[k2] = proj(gx[k2], gy[k2], gz[k2], ppx, ppy);
                     pxs[k2] = ppx;
                     pys[k2] = ppy;
                     oks[k2] = 1;
@@ -27428,49 +27474,57 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
             const int N = 20;
             const double D = 5.0;
             const int W = N + 1;
-            std::vector<double> zx((size_t)W * W, NAN);
-            std::vector<double> zy((size_t)W * W), zz((size_t)W * W);
-            std::vector<double> sx((size_t)W * W), sy((size_t)W * W);
+            // 1.6.0 网格缓存：采样仅在指纹变化（表达式/参数域/滑条值）时
+            // 全量重求值；每帧只做投影（纯算术）+ LOD 抽稀
+            EnsureSurfaceMesh(sf, N, D);
+            const double *gx = sf->meshWx.data();
+            const double *gy = sf->meshWy.data();
+            const double *gz = sf->meshWz.data();
+            std::vector<double> sx((size_t)W * W, NAN), sy((size_t)W * W, NAN);
+            // 投影全网格 + 屏幕足迹包围盒（LOD 判据）
+            double bx0 = 1e30, by0 = 1e30, bx1 = -1e30, by1 = -1e30;
             for (int i = 0; i <= N; ++i) {
                 for (int j = 0; j <= N; ++j) {
-                    double wx, wy, vz;
-                    if (sf->parametric) {
-                        // 1.0.8.2 参数曲面：uv 域采样（分量含 x/y 已在创建拒绝）
-                        sf->evalUV(sf->u0 + (sf->u1 - sf->u0) * i / N,
-                                   sf->v0 + (sf->v1 - sf->v0) * j / N,
-                                   wx, wy, vz);
-                    } else {
-                        wx = -D + 2 * D * i / N;
-                        wy = -D + 2 * D * j / N;
-                        vz = sf->evalAt(wx, wy);
-                    }
                     const size_t k = (size_t)i * W + j;
-                    zy[k] = wx; zz[k] = wy;   // zy 存世界 x、zz 存世界 y（列主序语义仅内部）
-                    if (std::isfinite(vz) && std::isfinite(wx) && std::isfinite(wy)) {
-                        zx[k] = vz;
-                        double ppx, ppy;
-                        proj(wx, wy, vz, ppx, ppy);
-                        sx[k] = ppx; sy[k] = ppy;
-                    } else {
-                        sx[k] = sy[k] = NAN;
-                    }
+                    if (std::isnan(gx[k])) continue;
+                    double ppx, ppy;
+                    proj(gx[k], gy[k], gz[k], ppx, ppy);
+                    sx[k] = ppx;
+                    sy[k] = ppy;
+                    if (ppx < bx0) bx0 = ppx;
+                    if (ppx > bx1) bx1 = ppx;
+                    if (ppy < by0) by0 = ppy;
+                    if (ppy > by1) by1 = ppy;
                 }
             }
-            // 四边形深度排序（远→近画家序）+ 法向光照
+            // LOD：屏幕足迹占比 → 抽稀步幅（占比大=近/大曲面细网格；远/小
+            // 曲面粗网格足矣——四边形数降 4/16/64 倍）。至少 4 段保形
+            const double area = V.width * V.height;
+            const double cov = (bx1 > bx0 && by1 > by0)
+                ? (bx1 - bx0) * (by1 - by0) / area : 0.0;
+            int S = cov > 0.5 ? 1 : (cov > 0.15 ? 2 : (cov > 0.04 ? 4 : 8));
+            if (S * 4 > N) {
+                S = N / 4;
+            }
+            // 四边形深度排序（远→近画家序）+ 法向光照（LOD 步幅 S 抽稀：
+            // 角点取缓存网格 stride 格，末行/列钳到 N——S 不整除 N 时
+            // 远角恒取 N（防越界；末端四边形略宽，同边界描线口径）
             struct Quad { float pts[8]; double depth; std::string color; };
             std::vector<Quad> quads;
-            quads.reserve((size_t)N * N);
-            for (int i = 0; i < N; ++i) {
-                for (int j = 0; j < N; ++j) {
+            quads.reserve((size_t)(N / S + 1) * (size_t)(N / S + 1));
+            for (int i = 0; i < N; i += S) {
+                const int i2 = (i + S > N) ? N : i + S;
+                for (int j = 0; j < N; j += S) {
+                    const int j2 = (j + S > N) ? N : j + S;
                     const size_t k00 = (size_t)i * W + j;
-                    const size_t k10 = (size_t)(i + 1) * W + j;
-                    const size_t k11 = (size_t)(i + 1) * W + j + 1;
-                    const size_t k01 = (size_t)i * W + j + 1;
+                    const size_t k10 = (size_t)i2 * W + j;
+                    const size_t k11 = (size_t)i2 * W + j2;
+                    const size_t k01 = (size_t)i * W + j2;
                     if (std::isnan(sx[k00]) || std::isnan(sx[k10])
                         || std::isnan(sx[k11]) || std::isnan(sx[k01])) continue;
-                    // 法向（对角线叉积）· 光照方向
-                    const double ax = zy[k11] - zy[k00], ay = zz[k11] - zz[k00], az = zx[k11] - zx[k00];
-                    const double bx = zy[k01] - zy[k10], by = zz[k01] - zz[k10], bz = zx[k01] - zx[k10];
+                    // 法向（世界坐标对角线叉积）· 光照方向
+                    const double ax = gx[k11] - gx[k00], ay = gy[k11] - gy[k00], az = gz[k11] - gz[k00];
+                    const double bx = gx[k01] - gx[k10], by = gy[k01] - gy[k10], bz = gz[k01] - gz[k10];
                     double nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
                     const double nl = sqrt(nx * nx + ny * ny + nz * nz);
                     double shade = 0.85;
@@ -27486,7 +27540,7 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
                     const size_t ks[4] = { k00, k10, k11, k01 };
                     for (int c = 0; c < 4; ++c) {
                         double ppx, ppy;
-                        dsum += V.project(zy[ks[c]], zz[ks[c]], zx[ks[c]], ppx, ppy);
+                        dsum += V.project(gx[ks[c]], gy[ks[c]], gz[ks[c]], ppx, ppy);
                         q.pts[c * 2] = (float)ppx;
                         q.pts[c * 2 + 1] = (float)ppy;
                     }
@@ -27514,36 +27568,25 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
                 edge.op = DrawOp::Polyline;
                 edge.color = ObjectColor(sf->color, darkTheme);
                 edge.lineWidth = 1.0f * (float)us;
-                bool open = false;
-                for (int i = 0; i <= N; ++i) {
-                    const size_t k = (size_t)i * W;
-                    if (std::isnan(sx[k])) { open = false; continue; }
-                    if (!open) { edge.pts.push_back((float)sx[k]); edge.pts.push_back((float)sy[k]); open = true; }
-                    else { edge.pts.push_back((float)sx[k]); edge.pts.push_back((float)sy[k]); }
-                }
-                if (edge.pts.size() >= 4) fillList.push_back({ sDep, edge });
-                edge.pts.clear();
-                open = false;
-                for (int i = 0; i <= N; ++i) {
-                    const size_t k = (size_t)i * W + N;
-                    if (std::isnan(sx[k])) { open = false; continue; }
-                    edge.pts.push_back((float)sx[k]); edge.pts.push_back((float)sy[k]);
-                }
-                if (edge.pts.size() >= 4) fillList.push_back({ sDep, edge });
-                edge.pts.clear();
-                for (int j = 0; j <= N; ++j) {
-                    const size_t k = (size_t)j;
-                    if (std::isnan(sx[k])) continue;
-                    edge.pts.push_back((float)sx[k]); edge.pts.push_back((float)sy[k]);
-                }
-                if (edge.pts.size() >= 4) fillList.push_back({ sDep, edge });
-                edge.pts.clear();
-                for (int j = 0; j <= N; ++j) {
-                    const size_t k = (size_t)N * W + j;
-                    if (std::isnan(sx[k])) continue;
-                    edge.pts.push_back((float)sx[k]); edge.pts.push_back((float)sy[k]);
-                }
-                if (edge.pts.size() >= 4) fillList.push_back({ sDep, edge });
+                // 1.6.0 LOD：边界描线同步幅抽稀（S 不整除 N 时末点必取，
+                // 边界弦化与原网格包络同形）。四条边：i 列 j=0 / i 列 j=N /
+                // j 行 i=0 / j 行 i=N
+                auto walkEdge = [&](int fixed, bool isCol) {
+                    edge.pts.clear();
+                    for (int t = 0; t <= N; t += S) {
+                        const int q = (t == N) ? N : t;   // 末点必取
+                        const size_t k = isCol ? (size_t)q * W + fixed
+                                               : (size_t)fixed * W + q;
+                        if (std::isnan(sx[k])) continue;
+                        edge.pts.push_back((float)sx[k]);
+                        edge.pts.push_back((float)sy[k]);
+                    }
+                    if (edge.pts.size() >= 4) fillList.push_back({ sDep, edge });
+                };
+                walkEdge(0, true);
+                walkEdge(N, true);
+                walkEdge(0, false);
+                walkEdge(N, false);
             }
             DrawCmd lb;
             lb.op = DrawOp::Text;

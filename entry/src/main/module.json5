@@ -9,14 +9,15 @@
     // phone，default 清单在华为手机上不可装。改为 phone/tablet/2in1 后经
     // 开鸿真机实测（1.1.2 hap 1000069）可装：华为/开鸿双渠道一包通吃，
     // 此口径固定，不再单独改单独出包
+    // 1.5.9 发行后调整：default 移除——开鸿实装验证走的是 phone 口径，
+    // default 清单对 HarmonyOS 阵营设备无益（1.1.2 起华为手机即不认 default），
+    // 保留 phone/tablet/2in1 三类型。
     "deviceTypes": [
       // 四十二包：追加 tablet——华为平板（MatePad 等）直装直跑；宽窄布局
       // 随窗口宽度断点自适应（与 2in1 同一断点机制），无需额外代码
-      "default",
       "phone",
       "tablet",
-      "2in1",
-      "pc"
+      "2in1"
     ],
     "deliveryWithInstall": true,
     "installationFree": false,

@@ -73,6 +73,17 @@ export struct SheetPanel {
   @State private editing: boolean = false;
   @State private input: string = '';
   @State private inputError: string = '';
+  // 1.6.0 折叠屏避让（华为自检：Mate 折叠屏手机形态「数据」页底部提示
+  // 不避让导航条，避让 <28vp）：非桌面（pc/2in1）且面板以侧栏/抽屉
+  // 形态使用时，底部提示按导航条避让口径托底（max(navPadVp, 28)）
+  @StorageProp('ui.desktop') private desktop: boolean = false;
+  @StorageProp('ui.navPadVp') private navPadVp: number = 0;
+  @StorageProp('ui.avoidFloorVp') private avoidFloorVp: number = 28;
+  private hintBottomAvoid(): number {
+    // 侧栏/抽屉形态（isWide=false）且非桌面才避让——宽屏左栏无导航条
+    // 悬浮，避让是多余留白
+    return (!this.desktop && !this.isWide) ? Math.max(this.navPadVp, this.avoidFloorVp) : 0;
+  }
   // 格内编辑器光标（自带键盘插入协议用；系统键盘模式由原生光标自理）
   @State private selA: number = 0;
   @State private selB: number = 0;
@@ -548,5 +559,8 @@ export struct SheetPanel {
     }
     .width('100%')
     .height('100%')
+    // 1.6.0 折叠屏避让：非桌面且侧栏/抽屉形态，底部留导航条避让——
+    // 提示条（错误条/再点一次提示）托在避让区上方，不再被导航条压住
+    .padding({ bottom: this.hintBottomAvoid() })
   }
 }

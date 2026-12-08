@@ -1,9 +1,13 @@
 // Privacy.ets — 应用内隐私政策页（1.1.0.6①：原「网页链接」改「次级界面
-// 链接」——开鸿系统实测 openLink 打不开系统浏览器（真机反馈），政策全文
+// 链接」——开鸿旧系统实测 openLink 打不开系统浏览器（真机反馈），政策全文
 // 随包内置；首次启动告知弹窗（Index.ets）与关于页（About.ets）均跳本页）。
+// 1.6.0 补：页尾加「在浏览器中查看」按钮——开鸿已修复应用内链接不能跳转
+// 系统浏览器的问题（用户 2026-12-07 实证：关于页隐私链接点开系统浏览器），
+// 旧系统行为不再成立；按钮对全部设备可用（openLink 失败静默）。
 // 内容与仓库 docs/privacy-policy.md 同源——政策内容有任何变更时两处同步，
 // 并同步 Index.ets 的 PRIVACY_POLICY_VERSION（日期式）触发全量重弹。
 import { router } from '@kit.ArkUI';
+import { common } from '@kit.AbilityKit';
 
 interface PolicySection {
   h: string;      // 小节标题
@@ -185,6 +189,28 @@ struct Privacy {
             .backgroundColor(this.cCard())
             .margin({ top: 16 })
           }, (sec: PolicySection) => sec.h)
+
+          // 1.6.0「在浏览器中查看」：打开系统浏览器中的在线政策全文
+          // （gitee 仓库 docs/privacy-policy.md，与本页同源）。开鸿已修复
+          // openLink 不可用问题（2026-12-07 用户实证），旧系统上失败静默
+          Text('在浏览器中查看')
+            .fontSize(14)
+            .fontColor(this.dark ? '#7FB2F0' : '#3A7BD5')
+            .textAlign(TextAlign.Center)
+            .width('100%')
+            .height(40)
+            .borderRadius(10)
+            .backgroundColor(this.dark ? '#2A2D31' : '#EAF1FB')
+            .margin({ top: 20 })
+            .onClick(() => {
+              try {
+                const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+                ctx.openLink(
+                  'https://gitee.com/CH_mengxiang/DreamEmber-GeoCalc/blob/master/docs/privacy-policy.md',
+                  { appLinkingOnly: false });
+              } catch (_e) {
+              }
+            })
 
           Blank()
         }

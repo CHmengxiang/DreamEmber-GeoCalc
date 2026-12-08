@@ -8,15 +8,15 @@ import { bundleManager, common } from '@kit.AbilityKit';
  * 1.0.0 已与实际构建（1.0.1→1.0.2）脱节两轮
  * 五十五包：整页重构——顶部加圆角应用图标；声明分三段（原创与商标/引擎
  * 出处/开源许可），开发者改实名与 AGC 一致（过华为开放测试审核）；新增
- * 开发者栏；开源仓库与隐私政策链接可点击跳转浏览器（UIAbilityContext
+ * 开发者栏；开源仓库链接可点击跳转浏览器（UIAbilityContext
  * .openLink）。六十六包补：引擎出处段补 RaTeX（MIT）与 KaTeX 字体（OFL）——
  * 55 包时只有 giac，58 包起 RaTeX/KaTeX 字体随包分发后声明需跟上（MIT
  * 要求保留版权声明，OFL 要求随字体附带许可文本，OFL.txt 已在 rawfile/fonts）
  * .openLink）。
+ * 1.6.0：隐私政策链接由跳转浏览器改为进应用内次级页面（Privacy.ets，
+ * 与首次安装告知弹窗同页）；仅开源仓库链接仍走 openUrl。
  */
 const REPO_URL = 'https://gitee.com/CH_mengxiang/DreamEmber-GeoCalc';
-const PRIVACY_URL =
-  'https://gitee.com/CH_mengxiang/DreamEmber-GeoCalc/blob/master/docs/privacy-policy.md';
 
 @Entry
 @Component
@@ -233,7 +233,11 @@ struct About {
               .fontSize(14)
               .fontColor(this.cLink())
               .lineHeight(22)
-              .onClick(() => this.openUrl(PRIVACY_URL))
+              // 1.6.0：由跳转系统浏览器改为进应用内次级页面（与首次安装
+              // 告知弹窗同一内置政策全文页 Privacy.ets，内容同源）
+              .onClick(() => {
+                router.pushUrl({ url: 'pages/Privacy' });
+              })
             Text('本应用不收集、不上传任何个人数据。')
               .fontSize(13)
               .fontColor(this.cFaint())
