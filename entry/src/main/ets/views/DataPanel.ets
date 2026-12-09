@@ -118,6 +118,11 @@ function tblNameCol(dark: boolean): string {
 export struct DataAnalysisPanel {
   @Prop dark: boolean = false;
   @Prop isWide: boolean = false;   // 宽屏左栏形态：数据源/图表左右分栏
+  // 1.6.1 导航条避让（华为自检同族核查：宽屏停靠面板底部固定控件——
+  // 统计表沉底行——非桌面时按导航条口径托底）
+  @StorageProp('ui.desktop') private desktop: boolean = false;
+  @StorageProp('ui.navPadVp') private navPadVp: number = 0;
+  @StorageProp('ui.avoidFloorVp') private avoidFloorVp: number = 28;
   // 第二十三包②：数据分析改从数据区选区启动（上游 经典路径 DataSource
   // setDataListFromSelection：打开时快照选区）——prefill 为选区数值序列
   //（逗号分隔），sourceLabel 为来源描述（如 "B1:B8 · 6 个数值"）；打开即
@@ -521,6 +526,10 @@ export struct DataAnalysisPanel {
         }
         .width('100%')
         .layoutWeight(1)
+        // 1.6.1：宽屏停靠形态统计表沉底——非桌面时托底避让导航条
+        //（窄屏分支在 Scroll 内可滚动，不需）
+        .padding({ bottom: (!this.desktop && this.isWide)
+          ? Math.max(this.navPadVp, this.avoidFloorVp) : 0 })
       } else {
         // 二十四包③：窄屏内容包进滚动——录入(约110vp)+直方图+统计表
         // (约180vp) 固定高合计超出抽屉档位，原先整块下溢、叠到底部 Tab 栏

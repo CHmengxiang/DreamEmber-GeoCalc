@@ -662,7 +662,10 @@ std::string GeoList::valueText() const
                        : chart == "line"    ? "折线图"
                        : chart == "scatter" ? "散点图"
                        : chart == "box"     ? "箱线图"
-                                            : "茎叶图";
+                       : chart == "pie"     ? "饼图"
+                       : chart == "step"    ? "阶梯图"
+                       : chart == "stick"   ? "竖线图"
+                                           : "茎叶图";
         return std::string(cn) + "（" + std::to_string(n)
              + (chart == "hist" ? " 组）" : chart == "box" ? " 数概括）" : " 条）");
     }

@@ -339,6 +339,17 @@ bool IsCommandCallName(const std::string &n)
         // 形式 1.0.7.x 起就有此洞，本轮一并堵上）
         "normal", "inversenormal", "binomialdist", "inversebinomial",
         "poisson", "inversepoisson",
+        // 1.6.2 冒烟修复：概率分布族全名进表——大写头 + 2/3 个数字实参
+        // 会被「快捷建点」劫持成点（Bernoulli(0.3,0) → 点 Bernoulli(0.3,0)、
+        // Binomial(10,.5,3) → 三维点），命令分支永不命中
+        "uniform", "triangular", "exponential", "logistic", "chisquared",
+        "tdistribution", "fdistribution", "hypergeometric", "pascal",
+        "bernoulli", "binomial", "weibull", "gamma", "beta", "lognormal",
+        "cauchy", "erlang",
+        "inverseuniform", "inversetriangular", "inverseexponential",
+        "inverselogistic", "inversechisquared", "inversetdistribution",
+        "inversefdistribution", "inverseweibull", "inversegamma",
+        "inversebeta", "inverselognormal", "inversecauchy", "inverseerlang",
         // 173包 自定义工具宏管理命令（防快捷建点劫持）
         "definetool", "deletetool", "renametool",
         // 173包 嵌套实参二期：tryCommand 已实现但漏注册的命令补齐（嵌套
