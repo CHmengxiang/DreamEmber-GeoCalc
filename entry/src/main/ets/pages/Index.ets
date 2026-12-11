@@ -595,6 +595,9 @@ struct Index {
           }
           .scrollBar(BarState.Auto)
           .align(Alignment.Top)
+          // 1.6.2（用户令）：侧栏内容超高出现滚动条时支持边界回弹——
+          // 顶部/底部越界拖动跟手回弹（EdgeEffect.Spring 弹簧效果）
+          .edgeEffect(EdgeEffect.Spring)
           // 1.5.9 ☰ 侧栏滚动修复（用户反馈：手机上侧栏底部内容缺失）：抽屉
           // Column 内的 Scroll 此前无高度约束——高度随内容撑开，而它排在
           // 标题区之下，滚到底时末尾一段仍落在屏幕外（可滚动量按整列高
@@ -609,6 +612,15 @@ struct Index {
         .height('100%')
         .backgroundColor(this.cSurface())
         .alignItems(HorizontalAlign.Start)
+        // 1.6.2（用户令）：抽屉内容区左滑收回——水平左滑超过 40vp 松手即关
+        //（与点遮罩/点菜单项关闭同口径）。水平 Pan 不与内部 Scroll 的垂直
+        // 滚动争抢（方向过滤），菜单行点击不受影响（位移小于点击阈值）
+        .gesture(PanGesture({ fingers: 1, direction: PanDirection.Horizontal })
+          .onActionEnd((e: GestureEvent) => {
+            if (e.offsetX < -40) {
+              this.menuOpen = false;
+            }
+          }))
         .transition(TransitionEffect.asymmetric(
           TransitionEffect.translate({ x: -380 }).animation({ duration: 200 }),
           TransitionEffect.translate({ x: -380 }).animation({ duration: 200 })

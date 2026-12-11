@@ -293,103 +293,81 @@ bool FnArity(const std::string &n, int &lo, int &hi)
 
 } // namespace
 
-// 命令调用名判定（六十九包②）：tryCommand 全集的小写名。表达式解析遇
-// Name( 命中此表时不再报「未知函数」，改报命令语义的专用文案（命令不可
-// 嵌入表达式/作为对象引用参与运算）——「Integral(x,1,6)x 在 Integral 右边
-// 插字符」类编辑破坏的报错从误导的「未知函数」改为可理解提示。
+// 命令调用名判定（六十九包②）：tryCommand 分发链全量小写名（1.6.2 全量
+// 同步：356 分支名 + 表达式级保留项，min/max 除外——两数形式回落表达式
+// 路径，入表会让嵌套数值实参被实化拦截失败）。表达式解析遇 Name( 命中
+// 此表时不再报「未知函数」，改报命令语义的专用文案（命令不可嵌入表达式/
+// 作为对象引用参与运算）——「Integral(x,1,6)x 在 Integral 右边插字符」类
+// 编辑破坏的报错从误导的「未知函数」改为可理解提示。
 // 大小写不敏感（与命令分发 ToLower 同规）。1.0.6.3 起导出（expr.h），
 // 快捷建点 "X(u,v)" 改写用同一张表排除命令名
 bool IsCommandCallName(const std::string &n)
 {
     static const char *kCmds[] = {
-        "midpoint", "point", "line", "segment", "ray", "vector", "circle",
-        "perpendicularline", "perpendicularbisector", "anglebisector", "angle",
-        "polygon", "tangent", "intersect", "distance", "slope", "length",
-        "area", "perimeter", "circumference", "radius", "translate", "rotate",
-        "reflect", "dilate", "slider", "startanimation", "stopanimation",
-        "derivative", "nthroot", "integral", "root", "extremum", "text",
-        "sequence", "element", "first", "last", "sort", "unique", "reverse",
-        "mean", "median", "sum", "product", "sd", "variance",
-        "fitline", "fitpoly", "fitexp", "correlationcoefficient",
-        "transpose", "determinant", "det", "invert", "identity", "row", "column",
-        "simplify", "expand", "factor",
-        "inversenormal", "binomialdist", "inversebinomial", "poisson",
-        "inversepoisson", "fitsin", "fitlogistic", "fitgrowth",
+        "absc", "addc", "angle", "anglebisector", "angularbisector", "anova",
+        "append", "applymatrix", "arc", "area", "arecollinear", "areconcurrent",
+        "areconcyclic", "arecongruent", "areequal", "areparallel", "areperpendicular", "arg",
+        "asymptote", "barchart", "barycenter", "bernoulli", "beta", "betadist",
+        "beziercurve", "binomial", "binomialcoefficient", "binomialdist", "boxplot", "cauchy",
+        "ceil", "center", "centroid", "chisquared", "chisquaredtest", "circle",
+        "circlearc", "circlesector", "circulararc", "circularsector", "circumcircle", "circumcirclearc",
+        "circumcirclesector", "circumcirculararc", "circumcircularsector", "circumference", "closestpoint", "coefficients",
+        "column", "completesquare", "complex", "complexroot", "complexroots", "cone",
+        "coneinfinite", "conic", "conjugate", "conjugatediameter", "contingencytable", "continuedfraction",
+        "correlationcoefficient", "countif", "covariance", "cross", "csolve", "cube",
+        "curvature", "curvaturevector", "curve", "curvecartesian", "cylinder", "cylinderinfinite",
+        "defined", "definetool", "degree", "deletetool", "denominator", "derivative",
+        "det", "determinant", "diameter", "difference", "dilate", "dimension",
+        "direction", "directrix", "distance", "div", "divc", "division",
+        "divisors", "divisorssum", "dodecahedron", "dot", "dotplot", "drop",
+        "eccentricity", "element", "ellipse", "erlang", "excentricity", "expand",
+        "exponential", "extremum", "factor", "factors", "fdistribution", "first",
+        "firstaxis", "firstaxislength", "fit", "fitexp", "fitgrowth", "fitline",
+        "fitlog", "fitlogistic", "fitpoly", "fitpow", "fitsin", "flatten",
+        "floor", "focus", "formulatext", "fractiontext", "frequency", "frequencypolygon",
+        "frequencytable", "frombase", "function", "gamma", "geometricmean", "harmonicmean",
+        "histogram", "histogramright", "hyperbola", "hypergeometric", "icosahedron", "identity",
+        "if", "im", "image", "implicitcurve", "implicitderivative", "incircle",
+        "indexof", "infinitecone", "infinitecylinder", "inflectionpoint", "insert", "integral",
+        "integralbetween", "interiorangles", "intersect", "intersectcircle", "intersection", "intersectionpaths",
+        "inversebeta", "inversebinomial", "inversecauchy", "inversechisquared", "inverseerlang", "inverseexponential",
+        "inversefdistribution", "inversegamma", "inverselogistic", "inverselognormal", "inversenormal", "inversepoisson",
+        "inversetdistribution", "inversetriangular", "inverseuniform", "inverseweibull", "invert", "isdefined",
+        "isfactored", "isinregion", "isinteger", "iteration", "iterationlist", "join",
+        "keepif", "last", "leftside", "leftsum", "length", "limit",
+        "limitabove", "limitbelow", "line", "lineareccentricity", "linebisector", "linegraph",
+        "locus", "logistic", "lognormal", "lowersum", "mad", "majoraxis",
+        "matrixrank", "maximize", "mean", "median", "midpoint", "minimize",
+        "minoraxis", "mirror", "mode", "mulc", "nderivative", "nextprime",
+        "normal", "normalquantileplot", "nthroot", "numerator", "octahedron", "ordinalrank",
+        "orthocenter", "orthogonalline", "orthogonalplane", "orthogonalvector", "osculatingcircle", "parabola",
+        "parallelplane", "parameter", "partialfractions", "pascal", "percentile", "perimeter",
+        "perpendicularbisector", "perpendicularline", "perpendicularplane", "perpendicularvector", "piechart", "plane",
+        "pmcc", "point", "pointin", "pointlist", "poisson", "polar",
+        "polygon", "polyline", "polynomial", "previousprime", "primefactors", "prism",
+        "product", "pyramid", "q1", "q3", "quartile", "quartile1",
+        "quartile3", "radius", "random", "randombetween", "randombinomial", "randomdiscrete",
+        "randomelement", "randomnormal", "randompoisson", "randompolynomial", "randomuniform", "ray",
+        "re", "rectanglessum", "rectanglesum", "reducedrowechelonform", "reflect", "relation",
+        "removablediscontinuity", "remove", "removeablediscontinuity", "removeundefined", "renametool", "residualplot",
+        "reverse", "revolve", "rightside", "root", "rootlist", "rootmeansquare",
+        "roots", "rotate", "row", "rsquare", "sample", "samplesd",
+        "samplevariance", "scatterplot", "sd", "secondaxis", "secondaxislength", "sector",
+        "segment", "semicircle", "semimajoraxislength", "semiminoraxislength", "sequence", "shear",
+        "shuffle", "sigmadx", "sigmady", "sigmax", "sigmay", "simplify",
+        "slider", "slope", "slopefield", "solve", "solveode", "sort",
+        "spearman", "sphere", "sphericaldistance", "spline", "split", "sqrtc",
+        "startanimation", "stemplot", "stepgraph", "stickgraph", "stopanimation", "stretch",
+        "subc", "sum", "sumsquarederrors", "surface", "surfacearea", "sxx",
+        "sxy", "syy", "tabletext", "take", "tangent", "taylor",
+        "taylorpolynomial", "taylorseries", "tdistribution", "tetrahedron", "text", "tiedrank",
+        "tmean2estimate", "tmeanestimate", "tobase", "translate", "transpose", "trapezoidalsum",
+        "triangular", "ttest", "ttest2", "ttestpaired", "turningpoint", "type",
+        "uniform", "union", "unique", "unitorthogonalvector", "unitperpendicularvector", "unitvector",
+        "uppersum", "variance", "vector", "vertex", "volume", "weibull",
+        "zip", "zmean2estimate", "zmean2test", "zmeanestimate", "zmeantest", "zproportion2estimate",
+        "zproportion2test", "zproportionestimate", "zproportiontest",
         "if"   // 表达式级 If(条件,则,否则)：防快捷建点改写劫持（If(2>1,3)）
-,
-        "take", "drop", "insert", "remove", "zip", "flatten", "join",
-        "frequency", "barchart", "histogram", "linegraph", "scatterplot",
-        "boxplot", "stemplot",
-        "sphere", "cylinder",   // 1.0.8.1 三维命令（防快捷建点改写劫持）
-        // 1.2.0.2 圆锥曲线（防快捷建点改写劫持——Ellipse 大写头无 = 会被
-        // 误判成建点 "Ellipse=(...)"）
-        "ellipse", "hyperbola", "parabola", "asymptote",
-        "circumcircle", "incircle", "centroid", "orthocenter",   // 1.2.0.4
-        "dot", "cross", "unitvector",   // 1.2.0.5 向量代数（防快捷建点劫持）
-        "curve",   // 1.2.0.6 空间参数曲线（防快捷建点劫持）
-        "taylor",   // 1.2.0.9 泰勒多项式（防快捷建点劫持）
-        "locus",    // 1.2.0.14 轨迹（防快捷建点劫持）
-        "complexroots", "csolve",   // 1.4.0.3 复根（防快捷建点劫持）
-        "solve",    // 1.5.5 实数解（防快捷建点劫持：Solve(x^2=4, x) 带逗号）
-        "complex", "re", "im", "absc", "arg", "conjugate", "sqrtc",
-        "mulc", "divc", "addc", "subc",   // 1.2.0.15 复数族（防劫持）
-        "plane", "surface",     // 1.0.8.2 三维命令（Plane(1,2,3)/参数曲面同防）
-        // 纯数值实参命令（1.0.8.1 补全：快捷建点改写只认「全数值参数」，
-        // 这些命令首参也是数，不进名单会被劫持成建点——Normal(0,1) 两参
-        // 形式 1.0.7.x 起就有此洞，本轮一并堵上）
-        "normal", "inversenormal", "binomialdist", "inversebinomial",
-        "poisson", "inversepoisson",
-        // 1.6.2 冒烟修复：概率分布族全名进表——大写头 + 2/3 个数字实参
-        // 会被「快捷建点」劫持成点（Bernoulli(0.3,0) → 点 Bernoulli(0.3,0)、
-        // Binomial(10,.5,3) → 三维点），命令分支永不命中
-        "uniform", "triangular", "exponential", "logistic", "chisquared",
-        "tdistribution", "fdistribution", "hypergeometric", "pascal",
-        "bernoulli", "binomial", "weibull", "gamma", "beta", "lognormal",
-        "cauchy", "erlang",
-        "inverseuniform", "inversetriangular", "inverseexponential",
-        "inverselogistic", "inversechisquared", "inversetdistribution",
-        "inversefdistribution", "inverseweibull", "inversegamma",
-        "inversebeta", "inverselognormal", "inversecauchy", "inverseerlang",
-        // 173包 自定义工具宏管理命令（防快捷建点劫持）
-        "definetool", "deletetool", "renametool",
-        // 173包 嵌套实参二期：tryCommand 已实现但漏注册的命令补齐（嵌套
-        // 实化/防劫持共用表——漏名=嵌套调用落「对象不存在」）。
-        // min/max 除外：两数形式回落表达式路径（无命令分支），入表会让
-        // 嵌套数值实参被实化拦截失败（Circle(A, max(1,2)) 回归锚锁死）
-        "image", "intersection", "union", "floor", "ceil",
-        "fit", "fitlog", "fitpow", "rsquare",
-        "cone", "cube", "prism", "pyramid", "revolve", "tetrahedron",
-        "dodecahedron", "icosahedron", "octahedron",
-        "parallelplane", "perpendicularplane",
-        "sphericaldistance", "surfacearea", "volume",
-        // 158包 GGB 对齐第一批（防劫持 + 嵌套实参实化）
-        "append", "difference", "roots", "iteration",
-        "sector", "arc", "semicircle",
-        // 159包 GGB 对齐第二批（防劫持 + 嵌套实参实化）
-        "dimension", "matrixrank", "keepif",
-        "random", "randombetween", "randomuniform", "randomnormal",
-        // 160包 GGB 对齐第三批（防劫持 + 嵌套实参实化）
-        "spline", "beziercurve",
-        // 161包 GGB 对齐第四批（防劫持 + 嵌套实参实化）
-        "conic", "countif",
-        "center", "focus", "directrix", "vertex",
-        "eccentricity", "lineareccentricity",
-        "semimajoraxislength", "semiminoraxislength",
-        "firstaxislength", "secondaxislength",
-        "firstaxis", "majoraxis", "secondaxis", "minoraxis",
-        "parameter", "polar", "conjugatediameter", "diameter",
-        "areparallel", "areperpendicular", "arecollinear", "areconcyclic",
-        "areconcurrent", "arecongruent", "areequal",
-        // 162包 GGB 对齐第四批（防劫持 + 嵌套实参实化）
-        "primefactors", "divisors", "divisorssum", "division", "div",
-        "frombase", "tobase", "isfactored", "nextprime", "previousprime",
-        "indexof", "removeundefined", "randomelement",
-        "tiedrank", "ordinalrank",
-        "shear", "stretch", "binomialcoefficient", "iterationlist",
-        // 163包 GGB 对齐第四批（防劫持 + 嵌套实参实化）
-        "polyline", "perpendicularvector", "unitperpendicularvector",
-        "direction", "closestpoint", "barycenter", "interiorangles",
-        "circumcirculararc", "circumcircularsector"
     };
     std::string low;
     low.reserve(n.size());

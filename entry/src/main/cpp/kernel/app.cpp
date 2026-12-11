@@ -7786,17 +7786,22 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
     // First(Second)Axis(+Length)/Parameter（上游 AlgoEccentricity/
     // AlgoAxis/AlgoAxisLength/AlgoParabolaParameter 口径；圆 e=0、
     // 抛物 e=1/p/2、退化未定义）
-    if (cmdLower == "eccentricity" && a.size() == 1) {
+    // 1.6.2 命名对齐：官方 Excentricity（TABLE_CONIC 400，上游拼写如此，
+    // 少一个 c），eccentricity 为英语表别名——两拼法同分支
+    if ((cmdLower == "eccentricity" || cmdLower == "excentricity")
+        && a.size() == 1) {
         GeoConic2 *src = dynamic_cast<GeoConic2 *>(lookup(a[0]));
         if (!src || !src->ok || src->ctype == 4) {
-            lastError = "Eccentricity 仅支持已定义非退化圆锥曲线";
+            lastError = std::string(cmdLower == "excentricity" ? "Excentricity"
+                : "Eccentricity") + " 仅支持已定义非退化圆锥曲线";
             made = nullptr;
             return true;
         }
         auto n = std::make_unique<GeoNumeric>();
         n->isFree = false;
         n->calc = [src]() -> double { return src->e; };
-        n->cmdName = "Eccentricity";
+        n->cmdName = cmdLower == "excentricity" ? "Excentricity"
+            : "Eccentricity";
         n->cmdArgs = a;
         n->inputs.push_back(src);
         n->update();
@@ -9136,7 +9141,10 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
     }
     // CircumcircularArc(A,B,C) / CircumcircularSector(A,B,C)：三点外接
     // 圆上的弧/扇形（上游 CmdCircumcircleArc(Sector)：外心 + A→C 弧过 B）
-    if ((cmdLower == "circumcirculararc" || cmdLower == "circumcircularsector")
+    // 1.6.2 命名对齐：官方 CircumcircleArc/Sector（TABLE_GEOMETRY 134/136）；
+    // Circumcircular* 为英语表别名；CircleArc/CircularArc 等见 Arc/Sector 分支
+    if ((cmdLower == "circumcirculararc" || cmdLower == "circumcircularsector"
+         || cmdLower == "circumcirclearc" || cmdLower == "circumcirclesector")
         && a.size() == 3) {
         GeoPoint *p1 = lookupPoint(a[0]);
         GeoPoint *p2 = lookupPoint(a[1]);
@@ -9153,8 +9161,9 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
             s->derivedCenter = true;
             s->p1 = p1;
             s->p2 = p3;
-            s->cmdName = cmdLower == "circumcirculararc" ? "CircumcircularArc"
-                : "CircumcircularSector";
+            s->cmdName = (cmdLower == "circumcirclearc"
+                || cmdLower == "circumcirculararc") ? "CircumcircleArc"
+                : "CircumcircleSector";
             s->cmdArgs = a;
             s->inputs.push_back(p1);
             s->inputs.push_back(p2);
@@ -9180,7 +9189,8 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
             s->update();
             return s;
         };
-        made = std::move(mk(cmdLower == "circumcircularsector"));
+        made = std::move(mk(cmdLower == "circumcirclesector"
+            || cmdLower == "circumcircularsector"));
         return true;
     }
     // 1.2.0.3 Asymptote(h[, n])：双曲线两渐近线（方向 sgn·a·û + b·v̂ 过中心，
@@ -10283,9 +10293,14 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         made = std::move(sd);
         return true;
     }
-    if (cmdLower == "perpendicularline" && a.size() == 2) {
+    // 1.6.2 命名对齐：官方 OrthogonalLine（TABLE_GEOMETRY 92），
+    // perpendicularline 为英语表别名——两拼法同分支，代数行按输入拼法命名
+    if ((cmdLower == "perpendicularline" || cmdLower == "orthogonalline")
+        && a.size() == 2) {
         // PerpendicularLine(点, 基准) — 上游 参数序：点在前，基准（直线/线段/
         // 一次函数图像）在后。先按点,基准解；若第一个参数不是点再试反序（容错）。
+        const std::string plCmdName = cmdLower == "orthogonalline"
+            ? "OrthogonalLine" : "PerpendicularLine";
         size_t pi = 0, bi = 1;
         GeoPoint *pt = lookupPoint(a[0]);
         GeoElement *baseArg = lookup(a[1]);
@@ -10306,7 +10321,7 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
             auto l3 = std::make_unique<GeoLine3>();
             l3->image = true;
             l3->inputs = { pt, basePl };
-            l3->cmdName = "PerpendicularLine";
+            l3->cmdName = plCmdName;
             l3->cmdArgs = { a[pi], a[bi] };
             GeoPoint *P0 = pt;
             GeoPlane *PL = basePl;
@@ -10344,7 +10359,7 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
                     l3->image = true;
                     if (cp0.ref) l3->inputs.push_back(cp0.ref);
                     l3->inputs.push_back(baseArg);
-                    l3->cmdName = "PerpendicularLine";
+                    l3->cmdName = plCmdName;
                     l3->cmdArgs = { a[pi], a[bi] };
                     const CmdPt P0 = cp0;
                     GeoElement *BASE = baseArg;
@@ -10398,7 +10413,7 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         l->pt = pt;
         l->base = baseArg;
         l->inputs = { pt, baseArg };
-        l->cmdName = "PerpendicularLine";
+        l->cmdName = plCmdName;
         l->cmdArgs = { a[pi], a[bi] };
         l->update();
         if (fabs(l->a) < 1e-15 && fabs(l->b) < 1e-15) {
@@ -10598,7 +10613,10 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
 
     // ---------- N5 作图核心 ----------
 
-    if (cmdLower == "perpendicularbisector" && a.size() == 2) {
+    // 1.6.2 命名对齐：官方 LineBisector（TABLE_GEOMETRY 110），
+    // perpendicularbisector 为英语表别名——两拼法同分支，代数行按输入拼法命名
+    if ((cmdLower == "perpendicularbisector" || cmdLower == "linebisector")
+        && a.size() == 2) {
         auto pts = needPts(2);
         if (pts.empty()) { made = nullptr; return true; }
         auto l = std::make_unique<GeoLine>();
@@ -10606,20 +10624,25 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         l->p1 = pts[0];
         l->p2 = pts[1];
         l->inputs = { pts[0], pts[1] };
-        l->cmdName = "PerpendicularBisector";
+        l->cmdName = cmdLower == "linebisector" ? "LineBisector"
+            : "PerpendicularBisector";
         l->cmdArgs = { a[0], a[1] };
         l->update();
         made = std::move(l);
         return true;
     }
-    if (cmdLower == "anglebisector" && a.size() == 3) {
+    // 1.6.2 命名对齐：官方 AngularBisector（TABLE_GEOMETRY 90），
+    // anglebisector 为英语表别名——两拼法同分支，代数行按输入拼法命名
+    if ((cmdLower == "anglebisector" || cmdLower == "angularbisector")
+        && a.size() == 3) {
         auto pts = needPts(3);
         if (pts.empty()) { made = nullptr; return true; }
         auto l = std::make_unique<GeoLine>();
         l->mode = GeoLine::Mode::AngleBisector;
         l->pt = pts[1];
         l->inputs = { pts[0], pts[1], pts[2] };
-        l->cmdName = "AngleBisector";
+        l->cmdName = cmdLower == "angularbisector" ? "AngularBisector"
+            : "AngleBisector";
         l->cmdArgs = { a[0], a[1], a[2] };
         l->update();
         if (fabs(l->a) < 1e-15 && fabs(l->b) < 1e-15) {
@@ -10895,7 +10918,10 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
     // 1.2.0.6 Curve(x, y, z, t)：空间参数曲线——t 为同名滑条（定义域即参数
     // 域，GGB 口径）；分量表达式 refs 模式解析（Surface 参数式同机制，
     // t 与滑条引用经 resolver 求值）；采样缓存 update 按指纹重采样
-    if (cmdLower == "curve" && a.size() == 4) {
+    // 1.6.2 命名对齐：官方 CurveCartesian（TABLE_FUNCTION 280），curve 为
+    // 英语表别名——两拼法同分支，代数行按输入拼法命名
+    if ((cmdLower == "curve" || cmdLower == "curvecartesian")
+        && a.size() == 4) {
         GeoNumeric *ts = dynamic_cast<GeoNumeric *>(lookup(a[3]));
         if (!ts) {
             lastError = "Curve 第 4 参数须为已有滑条（先建 t=Slider(...) 再 "
@@ -10941,7 +10967,8 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
             }
         }
         cv->inputs.push_back(ts);
-        cv->cmdName = "Curve";
+        cv->cmdName = cmdLower == "curvecartesian" ? "CurveCartesian"
+            : "Curve";
         cv->cmdArgs = a;
         cv->update();
         if (!cv->ok) {
@@ -11233,7 +11260,10 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
     //（法向=直线方向；GGB AlgoPerpendicularPlane 点+线同口径）。方向源：
     // 2D 直线（(b,−a,0)）、线段/射线（端点差，image 感知）、空间直线；两参
     // 序容错（点在后亦可）。法向零向量 → 报基准无法确定方向
-    if (cmdLower == "perpendicularplane" && a.size() == 2) {
+    // 1.6.2 命名对齐：官方 OrthogonalPlane（TABLE_3D 1081），
+    // perpendicularplane 为英语表别名——两拼法同分支，代数行按输入拼法命名
+    if ((cmdLower == "perpendicularplane" || cmdLower == "orthogonalplane")
+        && a.size() == 2) {
         size_t pi2 = 0, li2 = 1;
         GeoPoint *pp = lookupPoint(a[0]);
         GeoElement *ln = lookup(a[1]);
@@ -11244,13 +11274,16 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
             li2 = 0;
         }
         if (!pp || !ln) {
-            lastError = "PerpendicularPlane 需要（点, 直线/线段/射线/空间直线）且对象须已存在";
+            lastError = std::string(cmdLower == "orthogonalplane" ? "OrthogonalPlane"
+                : "PerpendicularPlane")
+                + " 需要（点, 直线/线段/射线/空间直线）且对象须已存在";
             made = nullptr;
             return true;
         }
         auto pl = std::make_unique<GeoPlane>();
         pl->inputs = { pp, ln };
-        pl->cmdName = "PerpendicularPlane";
+        pl->cmdName = cmdLower == "orthogonalplane" ? "OrthogonalPlane"
+            : "PerpendicularPlane";
         pl->cmdArgs = { a[pi2], a[li2] };
         GeoPoint *P0 = pp;
         GeoElement *LN = ln;
@@ -12614,18 +12647,21 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         return true;
     }
 
-    if (cmdLower == "reflect" && a.size() == 2) {
+    // 1.6.2 命名对齐：Mirror 为上游主名（TABLE_TRANSFORMATION 758），
+    // Reflect 是尾块英语别名——两拼法同分支，代数行按输入拼法命名
+    if ((cmdLower == "reflect" || cmdLower == "mirror") && a.size() == 2) {
         // Reflect(对象, 直线) / Reflect(对象, 点) / 1.1.3.11 Reflect(对象,
         // 平面) 面镜像与 3D 点镜像
+        const std::string mirrorCmdName = cmdLower == "mirror" ? "Mirror" : "Reflect";
         GeoElement *obj = lookup(a[0]);
         GeoElement *mirror = lookup(a[1]);
         GeoPoint *mp = lookupPoint(a[1]);
         GeoPlane *mpl = dynamic_cast<GeoPlane *>(mirror);
-        if (!obj || !mirror) { lastError = "Reflect 需要（对象, 直线/点/平面）"; made = nullptr; return true; }
+        if (!obj || !mirror) { lastError = mirrorCmdName + " 需要（对象, 直线/点/平面）"; made = nullptr; return true; }
         if (mpl) {
             // 面镜像：p' = p − 2((p·n̂)−d̂)n̂（法向未归一先归一）
             GeoPlane *MM = mpl;
-            made = makeImage3D(obj, "Reflect", { a[0], a[1] },
+            made = makeImage3D(obj, mirrorCmdName, { a[0], a[1] },
                                [MM](double x, double y, double z, double &ox,
                                     double &oy, double &oz) {
                 const double nl = sqrt(MM->a * MM->a + MM->b * MM->b
@@ -12638,7 +12674,7 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
                 oy = y - 2.0 * t * ny2;
                 oz = z - 2.0 * t * nz2;
             }, mpl);
-            if (!made) lastError = "Reflect 暂不支持该对象类型";
+            if (!made) lastError = mirrorCmdName + " 暂不支持该对象类型";
             return true;
         }
         if (mp) {
@@ -12646,18 +12682,18 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
             // 三坐标全反）
             if (ElementLives3D(obj) || mp->is3D) {
                 GeoPoint *mm = mp;
-                made = makeImage3D(obj, "Reflect", { a[0], a[1] },
+                made = makeImage3D(obj, mirrorCmdName, { a[0], a[1] },
                                    [mm](double x, double y, double z,
                                         double &ox, double &oy, double &oz) {
                                        ox = 2.0 * mm->x - x;
                                        oy = 2.0 * mm->y - y;
                                        oz = 2.0 * mm->z - z;
                                    }, mp);
-                if (!made) lastError = "Reflect 暂不支持该对象类型";
+                if (!made) lastError = mirrorCmdName + " 暂不支持该对象类型";
                 return true;
             }
             GeoPoint *mm = mp;
-            made = makeImage(obj, "Reflect", { a[0], a[1] }, [mm](double x, double y) {
+            made = makeImage(obj, mirrorCmdName, { a[0], a[1] }, [mm](double x, double y) {
                 return std::make_pair(2 * mm->x - x, 2 * mm->y - y);
             }, std::function<double(double)>(), mp);
         } else {
@@ -12668,7 +12704,7 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
                     || dynamic_cast<GeoRay *>(mirror));
             if (line3D || ElementLives3D(obj)) {
                 GeoElement *m = mirror;
-                made = makeImage3D(obj, "Reflect", { a[0], a[1] },
+                made = makeImage3D(obj, mirrorCmdName, { a[0], a[1] },
                                    [m](double x, double y, double z, double &ox,
                                        double &oy, double &oz) {
                     double ax, ay, az, bx, by, bz;
@@ -12697,7 +12733,7 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
                     oy = 2.0 * fy - y;
                     oz = 2.0 * fz - z;
                 }, mirror);
-                if (!made) lastError = "Reflect 暂不支持该对象类型";
+                if (!made) lastError = mirrorCmdName + " 暂不支持该对象类型";
                 return true;
             }
             GeoElement *m = mirror;
@@ -12708,9 +12744,9 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
                 double t = (la * x + lb * y - lc) / den;
                 return std::make_pair(x - 2 * t * la, y - 2 * t * lb);
             };
-            made = makeImage(obj, "Reflect", { a[0], a[1] }, map, std::function<double(double)>(), mirror);
+            made = makeImage(obj, mirrorCmdName, { a[0], a[1] }, map, std::function<double(double)>(), mirror);
         }
-        if (!made) lastError = "Reflect 暂不支持该对象类型";
+        if (!made) lastError = mirrorCmdName + " 暂不支持该对象类型";
         return true;
     }
     if (cmdLower == "dilate" && a.size() == 3) {
@@ -12866,7 +12902,12 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
     //（高阶噪声最优，k=5 时 0.037——固定 1e-4 会爆 1e5 放大）。展开点 a
     // 收数值对象引用（滑条随动）或字面量；系数缓存按 a 现值指纹，拖滑条
     // 只在变化后首算重算。产物 alt 闭包函数（Derivative 同款），n 阶 0..5
-    if (cmdLower == "taylor" && (a.size() == 2 || a.size() == 3)) {
+    // 1.6.2 命名对齐：官方 TaylorSeries（TABLE_FUNCTION 298），
+    // TaylorPolynomial 为英语表别名（上游 getCommand 归一到 TaylorSeries）——
+    // 三拼法与 taylor 同分支，代数行按输入拼法命名
+    if ((cmdLower == "taylor" || cmdLower == "taylorseries"
+         || cmdLower == "taylorpolynomial")
+        && (a.size() == 2 || a.size() == 3)) {
         GeoFunction *f = resolveFunctionArg(a[0]);
         if (!f) { lastError = "Taylor 需要（函数, 展开点[, 阶数]）"; made = nullptr; return true; }
         GeoNumeric *aNum = dynamic_cast<GeoNumeric *>(lookup(a[1]));
@@ -12942,9 +12983,12 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
             }
             return r;
         };
-        t->src = "Taylor(" + a[0] + ", " + a[1]
+        const std::string taylorCmdName = cmdLower == "taylorseries"
+            ? "TaylorSeries" : cmdLower == "taylorpolynomial"
+            ? "TaylorPolynomial" : "Taylor";
+        t->src = taylorCmdName + "(" + a[0] + ", " + a[1]
             + (a.size() == 3 ? ", " + a[2] : "") + ")";
-        t->cmdName = "Taylor";
+        t->cmdName = taylorCmdName;
         t->cmdArgs = { a[0], a[1] };
         if (a.size() == 3) t->cmdArgs.push_back(a[2]);
         t->inputs = { f };
@@ -14523,9 +14567,11 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
     // TrapezoidalSum/UpperSum/LowerSum(f, a, b[, n[, d]]) → 数值。
     // UpperSum/LowerSum 用区间采样极值近似（上游用 Brent 抛物线插值，
     // 教学场景采样足够）；其余为直接矩形/梯形公式。
+    // 1.6.2 命名对齐：官方 RectangleSum（TABLE_FUNCTION 296）；旧拼
+    // rectanglessum（双 s）留兼容（老 .ggb 往返）
     if (cmdLower == "leftsum" || cmdLower == "rectanglessum"
-        || cmdLower == "trapezoidalsum" || cmdLower == "uppersum"
-        || cmdLower == "lowersum") {
+        || cmdLower == "rectanglesum" || cmdLower == "trapezoidalsum"
+        || cmdLower == "uppersum" || cmdLower == "lowersum") {
         GeoFunction *f = resolveFunctionArg(a[0]);
         if (!f) {
             lastError = "Riemann 和需要（函数, 下限, 上限[, n[, d]])";
@@ -14543,7 +14589,9 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         }
         NumRefExpr bd;   // RectanglesSum 第 5 参 d（0..1 分隔比）
         GeoNumeric *dObj = nullptr;
-        if (cmdLower == "rectanglessum" && a.size() == 5) {
+        const bool isRect = (cmdLower == "rectanglessum"
+            || cmdLower == "rectanglesum");
+        if (isRect && a.size() == 5) {
             if (!numRefArg(a[4], bd, ndeps)) {
                 lastError = "RectanglesSum 分隔比须为数或数值对象";
                 made = nullptr;
@@ -14551,9 +14599,9 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
             }
             dObj = dynamic_cast<GeoNumeric *>(lookup(a[4]));
             if (dObj) ndeps.push_back(dObj);
-        } else if ((cmdLower == "rectanglessum" && a.size() != 5)
-                   || (cmdLower != "rectanglessum" && a.size() != 4)) {
-            lastError = cmdLower == "rectanglessum"
+        } else if ((isRect && a.size() != 5)
+                   || (!isRect && a.size() != 4)) {
+            lastError = isRect
                 ? "RectanglesSum 需要（函数, 下限, 上限, n, d）"
                 : "Riemann 和需要（函数, 下限, 上限, n）";
             made = nullptr;
@@ -14562,7 +14610,7 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         auto n = std::make_unique<GeoNumeric>();
         n->isFree = false;
         n->cmdName = cmdLower == "leftsum" ? "LeftSum"
-            : cmdLower == "rectanglessum" ? "RectanglesSum"
+            : isRect ? "RectanglesSum"
             : cmdLower == "trapezoidalsum" ? "TrapezoidalSum"
             : cmdLower == "uppersum" ? "UpperSum" : "LowerSum";
         n->cmdArgs = a;
@@ -14588,7 +14636,7 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
                 for (int i = 1; i < N; ++i) s += 2 * src->evalAt(ad + i * step);
                 return s * step / 2;
             }
-            if (kind == "rectanglessum") {
+            if (kind == "rectanglessum" || kind == "rectanglesum") {
                 double d = bd.evalNow();
                 if (!(d >= 0 && d <= 1)) return NAN;
                 for (int i = 0; i < N; ++i)
@@ -14773,17 +14821,19 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         return true;
     }
 
-    // RemoveableDiscontinuity(f, x0) → 可去间断点极限值（数值）
-    if (cmdLower == "removeablediscontinuity" && a.size() == 2) {
+    // 1.6.2 命名对齐：官方 RemovableDiscontinuity（TABLE_FUNCTION 278）；
+    // 旧拼 removeablediscontinuity（多 a）留兼容（老 .ggb 往返）
+    if ((cmdLower == "removablediscontinuity"
+         || cmdLower == "removeablediscontinuity") && a.size() == 2) {
         GeoFunction *f = resolveFunctionArg(a[0]);
-        if (!f) { lastError = "RemoveableDiscontinuity 需要（函数, x0）"; made = nullptr; return true; }
+        if (!f) { lastError = "RemovableDiscontinuity 需要（函数, x0）"; made = nullptr; return true; }
         double x0 = 0;
         if (!numArg(a[1], x0)) { lastError = "间断点位置须为数: " + a[1]; made = nullptr; return true; }
         auto n = std::make_unique<GeoNumeric>();
         n->isFree = false;
-        n->cmdName = "RemoveableDiscontinuity";
+        n->cmdName = "RemovableDiscontinuity";
         n->cmdArgs = a;
-        n->cmd = "RemoveableDiscontinuity(" + a[0] + ", " + a[1] + ")";
+        n->cmd = "RemovableDiscontinuity(" + a[0] + ", " + a[1] + ")";
         GeoFunction *src = f;
         const double x00 = x0;
         n->calc = [src, x00]() {
@@ -16704,7 +16754,10 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         }
         return pts;
     };
-    if (cmdLower == "infinitecylinder" && a.size() == 3) {
+    // 1.6.2 命名对齐：官方 CylinderInfinite（TABLE_3D 1093），
+    // infinitecylinder 为英语表别名——两拼法同分支
+    if ((cmdLower == "infinitecylinder" || cmdLower == "cylinderinfinite")
+        && a.size() == 3) {
         std::vector<bool> lits;
         auto pts = axisPts3(2, lits);
         if (pts.empty()) { made = nullptr; return true; }
@@ -16723,7 +16776,8 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         c->topPt = top.release();
         c->radius = r;
         c->fillAlpha = 0.5;
-        c->cmdName = "InfiniteCylinder";
+        c->cmdName = cmdLower == "cylinderinfinite" ? "CylinderInfinite"
+            : "InfiniteCylinder";
         c->cmdArgs = a;
         // 仅命名点进 inputs（字面载体点随后释放，不得留悬垂依赖）
         for (size_t i = 0; i < pts.size() && i < lits.size(); ++i)
@@ -16733,7 +16787,10 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         made = std::move(c);
         return true;
     }
-    if (cmdLower == "infinitecone" && a.size() == 3) {
+    // 1.6.2 命名对齐：官方 ConeInfinite（TABLE_3D 1087），
+    // infinitecone 为英语表别名——两拼法同分支
+    if ((cmdLower == "infinitecone" || cmdLower == "coneinfinite")
+        && a.size() == 3) {
         std::vector<bool> lits;
         auto pts = axisPts3(2, lits);
         if (pts.empty()) { made = nullptr; return true; }
@@ -16752,7 +16809,8 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         cn->basePt = base.release();
         cn->radius = r;
         cn->fillAlpha = 0.5;
-        cn->cmdName = "InfiniteCone";
+        cn->cmdName = cmdLower == "coneinfinite" ? "ConeInfinite"
+            : "InfiniteCone";
         cn->cmdArgs = a;
         for (size_t i = 0; i < pts.size() && i < lits.size(); ++i)
             if (!lits[i]) cn->inputs.push_back(pts[i]);
@@ -17237,9 +17295,16 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         made = std::move(s);
         return true;
     }
-    if ((cmdLower == "sector" || cmdLower == "arc")
+    // 1.6.2 命名对齐：官方 CircleArc/CircleSector（TABLE_GEOMETRY 126/132），
+    // CircularArc/CircularSector 为英语表别名（上游 getCommand 归一到
+    // CircleArc/CircleSector）——四别名与 arc/sector 同分支，代数行按输入
+    // 拼法命名；弧族（arc/circlearc/circulararc）不填充，扇形族填充
+    if ((cmdLower == "sector" || cmdLower == "arc" || cmdLower == "circlesector"
+         || cmdLower == "circlearc" || cmdLower == "circularsector"
+         || cmdLower == "circulararc")
         && (a.size() == 3 || a.size() == 4)) {
-        bool filled = (cmdLower != "arc");
+        bool filled = (cmdLower == "sector" || cmdLower == "circlesector"
+            || cmdLower == "circularsector");
         if (a.size() == 4) {
             Expr fe;
             std::string err;
@@ -17263,7 +17328,12 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         s->p1 = p1;
         s->p2 = p2;
         s->filled = filled;
-        s->cmdName = cmdLower == "sector" ? "Sector" : "Arc";
+        s->cmdName = cmdLower == "sector" ? "Sector"
+            : cmdLower == "circlesector" ? "CircleSector"
+            : cmdLower == "circularsector" ? "CircularSector"
+            : cmdLower == "circlearc" ? "CircleArc"
+            : cmdLower == "circulararc" ? "CircularArc"
+            : "Arc";
         s->cmdArgs = a;
         s->inputs = { c, p1, p2 };
         s->update();
@@ -20438,6 +20508,7 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         || cmdLower == "pascal" || cmdLower == "bernoulli"
         || cmdLower == "binomial" || cmdLower == "weibull"
         || cmdLower == "gamma" || cmdLower == "beta"
+        || cmdLower == "betadist"
         || cmdLower == "lognormal" || cmdLower == "cauchy"
         || cmdLower == "erlang") {
         // 参数解析（按分布族各自 arity）
@@ -20524,9 +20595,11 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
                 return GammaCdf(x, k, theta); })) { lastError = "Gamma 需要（形状, 尺度, x）"; made = nullptr; return true; }
             return true;
         }
-        if (cmdLower == "beta") {
-            if (!mkDist("Beta", 2, [](double a, double b, double _c, double x) {
-                return BetaCdf(x, a, b); })) { lastError = "Beta 需要（形状a, 形状b, x）"; made = nullptr; return true; }
+        // 1.6.2 命名对齐：官方 BetaDist（TABLE_PROBABILITY 674，主表无裸
+        // Beta）；beta 为我方既有名留兼容。代数行按输入拼法命名
+        if (cmdLower == "beta" || cmdLower == "betadist") {
+            if (!mkDist(cmdLower == "betadist" ? "BetaDist" : "Beta", 2, [](double a, double b, double _c, double x) {
+                return BetaCdf(x, a, b); })) { lastError = cmdLower == "betadist" ? "BetaDist 需要（形状a, 形状b, x）" : "Beta 需要（形状a, 形状b, x）"; made = nullptr; return true; }
             return true;
         }
         if (cmdLower == "lognormal") {
