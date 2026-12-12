@@ -274,6 +274,10 @@ bool FnArity(const std::string &n, int &lo, int &hi)
     if (low == "log") { lo = 1; hi = 2; return true; }
     if (low == "min" || low == "max") { lo = 2; hi = 2; return true; }
     if (low == "random") { lo = 0; hi = 0; return true; }
+    // 168包 1.6.4：函数族与文本族批（上游 ParserFunctionsFactory 口径）
+    // round(x,y) 双参保留 y 位小数；nroot(x,n) 任意次根；atan2d 度制双参
+    if (low == "round") { lo = 1; hi = 2; return true; }
+    if (low == "nroot" || low == "atan2d" || low == "arctan2d") { lo = 2; hi = 2; return true; }
     lo = 1;
     hi = 1;
     static const char *kFns[] = { "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh",
@@ -284,7 +288,16 @@ bool FnArity(const std::string &n, int &lo, int &hi)
                                   // cosec/csc、cosech/csch 同义、sgn=sign 别名）
                                   "cot", "cotan", "sec", "csc", "cosec", "sech", "coth",
                                   "csch", "cosech", "asinh", "acosh", "atanh", "cbrt",
-                                  "sgn", "fractionalpart", "deg", "log2" };
+                                  "sgn", "fractionalpart", "deg", "log2",
+                                  // 168包 1.6.4：函数族补齐——度制反三角 8
+                                  //（asind/arcsind、acosd/arccosd、atand/arctand、
+                                  // atan2d/arctan2d 度制双参）+ 全名/别名 12
+                                  //（arcsin/arccos/arctan、arcsinh/arccosh/arctanh、
+                                  // arctan2、cotanh、ld、lg、real、imaginary）
+                                  "asind", "arcsind", "acosd", "arccosd", "atand",
+                                  "arctand", "atan2d", "arctan2d", "arcsin", "arccos",
+                                  "arctan", "arcsinh", "arccosh", "arctanh", "arctan2",
+                                  "cotanh", "ld", "lg", "real", "imaginary" };
     for (const char *f : kFns) {
         if (low == f) return true;
     }
@@ -293,12 +306,14 @@ bool FnArity(const std::string &n, int &lo, int &hi)
 
 } // namespace
 
-// 命令调用名判定（六十九包②）：tryCommand 分发链全量小写名（1.6.3 全量
-// 同步：391 分支名 + 表达式级保留项，min/max 除外——两数形式回落表达式
+// 命令调用名判定（六十九包②）：tryCommand 分发链全量小写名（1.6.4
+// 全量同步：402 分支名 + 表达式级保留项，min/max 除外——两数形式回落表达式
 // 路径，入表会让嵌套数值实参被实化拦截失败）。1.6.3 新增 17 名（统计分解
 // 族 meanx/meany/sdx/sdy/samplesdx/samplesdy/sigmaxx/sigmaxy/sigmayy、
 // fitlinex/fitliney/fitimplicit、zipf、inversezipf/inversepascal/
-// inversehypergeometric/inversebinomialminimumtrials）。表达式解析遇 Name( 命中
+// inversehypergeometric/inversebinomialminimumtrials）；1.6.4 新增 11 名
+//（文本族 latex/surdtext/scientifictext/verticaltext/rotatetext/ordinal/
+// replaceall/lettertounicode/texttounicode/unicodetoletter/unicodetotext）。表达式解析遇 Name( 命中
 // 此表时不再报「未知函数」，改报命令语义的专用文案（命令不可嵌入表达式/
 // 作为对象引用参与运算）——「Integral(x,1,6)x 在 Integral 右边插字符」类
 // 编辑破坏的报错从误导的「未知函数」改为可理解提示。
@@ -371,6 +386,12 @@ bool IsCommandCallName(const std::string &n)
         "uppersum", "variance", "vector", "vertex", "volume", "weibull",
         "zip", "zipf", "zmean2estimate", "zmean2test", "zmeanestimate", "zmeantest", "zproportion2estimate",
         "zproportion2test", "zproportionestimate", "zproportiontest",
+        // 168包 1.6.4：文本族 11（latex/surdtext/scientifictext/verticaltext/
+        // rotatetext/ordinal/replaceall/lettertounicode/texttounicode/
+        // unicodetoletter/unicodetotext）
+        "latex", "surdtext", "scientifictext", "verticaltext", "rotatetext",
+        "ordinal", "replaceall", "lettertounicode", "texttounicode",
+        "unicodetoletter", "unicodetotext",
         "if"   // 表达式级 If(条件,则,否则)：防快捷建点改写劫持（If(2>1,3)）
     };
     std::string low;
@@ -495,10 +516,64 @@ double CallFnN(const std::string &n, const double *v, int argc)
             if (x <= 0) return NAN;
             return std::log2(x);
         }
+        // 168包 1.6.4：函数族补齐（上游 ParserFunctionsFactory 口径）
+        // 度制反三角：结果按度输出（输入弧度——调用者传弧度值，同上游
+        // ARCSIND=asin(x)*180/π 口径）；全名/别名同义；real/imaginary 对
+        // 实数输入分别恒等/0（上游 RealValue/ImaginaryValue 复数拆解，
+        // 本求值器实数域：real(x)=x、imaginary(x)=0）
+        if (n == "asind" || n == "arcsind") {
+            if (std::fabs(x) > 1) return NAN;
+            return asin(x) * 180.0 / M_PI;
+        }
+        if (n == "acosd" || n == "arccosd") {
+            if (std::fabs(x) > 1) return NAN;
+            return acos(x) * 180.0 / M_PI;
+        }
+        if (n == "atand" || n == "arctand") return atan(x) * 180.0 / M_PI;
+        if (n == "arcsin") return asin(x);
+        if (n == "arccos") return acos(x);
+        if (n == "arctan") return atan(x);
+        if (n == "arcsinh") return asinh(x);
+        if (n == "arccosh") return x < 1 ? NAN : acosh(x);
+        if (n == "arctanh") return std::fabs(x) >= 1 ? NAN : atanh(x);
+        if (n == "cotanh") {
+            const double t = tanh(x);
+            if (std::fabs(t) < 1e-15) return NAN;
+            return 1.0 / t;
+        }
+        if (n == "ld") {
+            if (x <= 0) return NAN;
+            return std::log2(x);
+        }
+        if (n == "lg") {
+            if (x <= 0) return NAN;
+            return log10(x);
+        }
+        if (n == "real") return x;
+        if (n == "imaginary") return 0.0;
         return NAN;
     }
     // 双参（N6）
     double a = v[0], b = v[1];
+    // 168包 1.6.4：round(x,y) 保留 y 位小数（上游 ROUND2）；nroot(x,n)
+    // 任意次根（上游 NROOT）；atan2d/arctan2d 度制反正切（结果按度）
+    if (n == "round" && argc == 2) {
+        if (!std::isfinite(b) || b < 0 || b > 15) return NAN;
+        const double sc = std::pow(10.0, b);
+        // 远离零舍入（上游口径）：正数 floor(x+0.5)，负数 ceil(x−0.5)
+        return (a >= 0 ? std::floor(a * sc + 0.5) : std::ceil(a * sc - 0.5)) / sc;
+    }
+    if (n == "nroot") {
+        if (a < 0 && std::fmod(b, 1.0) != 0) return NAN;   // 负底非整数次根无实解
+        if (b == 0) return 1.0;
+        if (a < 0) {   // 负底奇数整数次根：−∛|a|（pow 对负底非整指数返 NaN）
+            const double ib = std::round(b);
+            if (std::fabs(b - ib) > 1e-9 || ((long long)ib % 2 == 0)) return NAN;
+            return -std::pow(-a, 1.0 / b);
+        }
+        return std::pow(a, 1.0 / b);
+    }
+    if (n == "atan2d" || n == "arctan2d") return atan2(a, b) * 180.0 / M_PI;
     if (n == "mod") {
         // 上游/欧几里得语义：结果与除数同号（fmod 与被除数同号需校正）
         if (b == 0) return NAN;

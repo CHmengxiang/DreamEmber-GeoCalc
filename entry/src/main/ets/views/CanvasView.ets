@@ -1168,10 +1168,60 @@ export struct CanvasView {
 
   // 画布文本入口（帧协议 't'）：整串 LaTeX 文本排版成功即整串排版，否则
   // 走 $…$ 混排/纯文本；多行（\n）逐行绘制，行距 1.35×字号
+  // 168包 1.6.4：RotateText/VerticalText 产物（\rotatebox{度}{内容}）——
+  // RaTeX 无 rotatebox 命令：剥离外壳，内容按混排链绘制，绕文本盒中心旋转
+  //（上游 rotatebox 绕盒心；宽度近似量取，LaTeX 段按字形盒累加）
+  private drawRotateBox(text: string, x: number, y: number, color: string,
+    fs: number, style: number): void {
+    const m = /^\\rotatebox\{(-?\d+(?:\.\d+)?)\}\{/.exec(text);
+    if (m === null) {
+      this.drawLineMixed(text, x, y, color, fs, style);
+      return;
+    }
+    const deg = parseFloat(m[1]);
+    // 配对收尾 }（外壳内花括号计数）
+    let depth = 0;
+    let end = -1;
+    for (let i = m[0].length - 1; i < text.length; ++i) {
+      const c = text.charAt(i);
+      if (c === '{') {
+        ++depth;
+      } else if (c === '}') {
+        --depth;
+        if (depth === 0) {
+          end = i;
+          break;
+        }
+      }
+    }
+    if (end < 0) {
+      this.drawLineMixed(text, x, y, color, fs, style);
+      return;
+    }
+    const inner = text.substring(m[0].length, end);
+    // 近似盒宽（$ 定界剥掉；LaTeX 段按 0.62em/字符估）
+    this.ctx.font = this.plainFont(fs, style);
+    let w = 0;
+    for (const seg of inner.split('$')) {
+      if (seg.length === 0) continue;
+      w += this.ctx.measureText(seg).width;
+    }
+    const h = fs * 1.2;
+    this.ctx.save();
+    this.ctx.translate(x + w / 2, y + h / 2);
+    this.ctx.rotate(deg * Math.PI / 180);
+    this.drawLineMixed(inner, -w / 2, -h / 2 + fs * 0.8, color, fs, style);
+    this.ctx.restore();
+  }
+
   private drawTextMixed(text: string, x: number, y: number, color: string,
     style: number = 0, scale: number = 1): void {
     const fs = Math.round(14 * this.uiScale * scale);
     this.ctx.font = this.plainFont(fs, style);
+    if (/^\\rotatebox\{/.test(text)) {
+      this.drawRotateBox(text, x, y, color, fs, style);
+      return;
+    }
     if ((style & 1) !== 0) {
       const lays = this.latexTextLines(text, color);
       if (lays !== null) {

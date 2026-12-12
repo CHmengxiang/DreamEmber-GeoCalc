@@ -15699,6 +15699,410 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         made = std::move(out);
         return true;
     }
+    // ---------- 168包 1.6.4：文本族补齐（上游 TABLE_TEXT 11 件） ----------
+    // LaTeX(对象[, 代值布尔[, 显名布尔]]) → LaTeX 文本对象（isLaTeX 整串排版）；
+    // SurdText(数值[, 根号候选列表]) → 根式文本（PSLQ 有界搜索 a+b√c）；
+    // ScientificText(数值[, 位数]) → 科学计数文本；VerticalText(文本[, P]) /
+    // RotateText(文本, 角) → \rotatebox LaTeX 串（画布旋转绘制）；
+    // Ordinal(数值) → 序数文本；ReplaceAll(串, 匹配, 替换) → 替换文本；
+    // LetterToUnicode/TextToUnicode/UnicodeToLetter/UnicodeToText 编码互转。
+    if (cmdLower == "latex" && !a.empty()) {
+        auto t = std::make_unique<GeoText>();
+        t->cmdName = "LaTeX";
+        t->cmdArgs = a;
+        std::string content;
+        GeoElement *obj = nullptr;
+        if (a[0].size() >= 2 && a[0].front() == '"') {
+            content = a[0].substr(1, a[0].size() - 2);   // 字面串直显
+        } else if (a[0].size() == 1 || (a[0].size() >= 2
+                   && a[0].front() == '(' && a[0].back() == ')')) {
+            content = a[0];   // 表达式原文（LaTeX 源）
+        } else {
+            obj = lookup(a[0]);
+            if (!obj) { lastError = "LaTeX 引用了不存在的对象: " + a[0]; made = nullptr; return true; }
+            content = obj->definitionText();
+        }
+        for (size_t i = 1; i < a.size() && i <= 2; ++i) {
+            Expr nb;
+            std::string ne;
+            double bv = 0;
+            if (!nb.parse(a[i], ne) || nb.containsX()
+                || !std::isfinite(bv = nb.eval(0.0))) {
+                lastError = "LaTeX 第 " + std::to_string(i) + " 参须为布尔";
+                made = nullptr;
+                return true;
+            }
+            if (bv != 0 && i == 2 && obj) {
+                content = obj->label + " = " + content;   // 显名口径
+            }
+        }
+        t->text = content;
+        t->isLaTeX = true;
+        if (obj) t->refs.push_back(obj), t->inputs.push_back(obj);
+        t->update();
+        made = std::move(t);
+        return true;
+    }
+    if (cmdLower == "surdtext" && a.size() >= 1) {
+        auto t = std::make_unique<GeoText>();
+        t->cmdName = "SurdText";
+        t->cmdArgs = a;
+        // 实参解析：字面量直取；对象标签取现值快照（依随重算）
+        double num0 = NAN;
+        GeoElement *numObj = nullptr;
+        {
+            Expr e0;
+            std::string err0;
+            if (e0.parse(a[0], err0) && !e0.containsX()) {
+                num0 = e0.eval(0.0);
+            } else if (GeoNumeric *nn = dynamic_cast<GeoNumeric *>(lookup(a[0]))) {
+                numObj = nn;
+                num0 = nn->value;
+            } else {
+                lastError = "SurdText 参数须为数值或数值对象";
+                made = nullptr;
+                return true;
+            }
+        }
+        // PSLQ 有界启发式：num = a + b·√c（小整数搜索；c 外层优先无平方
+        // 因子表示——2√2 先于 1√8 命中；未命中回退普通数值文本）
+        t->calc = [a, num0, numObj](GeoText *g) {
+            double num = num0;
+            if (numObj) {
+                if (auto *nn = dynamic_cast<GeoNumeric *>(numObj)) {
+                    num = nn->value;
+                }
+            }
+            if (!std::isfinite(num)) { g->text = "?"; return; }
+            const double r = std::round(num);
+            if (std::fabs(num - r) < 1e-9) {
+                g->text = FormatNum(r);
+                return;
+            }
+            bool found = false;
+            std::string hit;
+            for (int c = 2; c <= 200 && !found; ++c) {
+                if (std::fmod(std::sqrt((double)c) * 1.0, 1.0) == 0.0) continue;  // 完全平方跳过
+                const double sq = std::sqrt((double)c);
+                for (int b = -30; b <= 30; ++b) {
+                    if (b == 0) continue;
+                    for (int a2 = -60; a2 <= 60; ++a2) {
+                        if (std::fabs(num - (a2 + b * sq)) < 1e-9) {
+                            if (a2 > 0) hit += "+" + FormatNum((double)a2);
+                            else if (a2 < 0) hit += "−" + FormatNum((double)-a2);
+                            if (!hit.empty()) hit += (b > 0 ? "+" : "−");
+                            hit += FormatNum(std::fabs((double)b))
+                                 + "\\sqrt{" + std::to_string(c) + "}";
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (found) break;
+                }
+            }
+            g->text = found ? hit : FormatNum(num);
+        };
+        t->update();
+        made = std::move(t);
+        return true;
+    }
+    if (cmdLower == "scientifictext" && a.size() >= 1) {
+        auto t = std::make_unique<GeoText>();
+        t->cmdName = "ScientificText";
+        t->cmdArgs = a;
+        int prec = 15;
+        if (a.size() >= 2) {
+            Expr e;
+            std::string err;
+            double pv = 0;
+            if (!e.parse(a[1], err) || !std::isfinite(pv = e.eval(0.0))) {
+                lastError = "ScientificText 位数须为数值";
+                made = nullptr;
+                return true;
+            }
+            prec = (int)pv;
+        }
+        // 实参解析：首参字面量或数值对象
+        double v0 = NAN;
+        GeoElement *vObj = nullptr;
+        {
+            Expr e0;
+            std::string err0;
+            if (e0.parse(a[0], err0) && !e0.containsX()) {
+                v0 = e0.eval(0.0);
+            } else if (GeoNumeric *nn = dynamic_cast<GeoNumeric *>(lookup(a[0]))) {
+                vObj = nn;
+                v0 = nn->value;
+            } else {
+                lastError = "ScientificText 参数须为数值或数值对象";
+                made = nullptr;
+                return true;
+            }
+        }
+        t->calc = [a, prec, v0, vObj](GeoText *g) {
+            double v = v0;
+            if (vObj) {
+                if (auto *nn = dynamic_cast<GeoNumeric *>(vObj)) {
+                    v = nn->value;
+                }
+            }
+            if (!std::isfinite(v)) { g->text = ""; return; }
+            if (prec < 1 || prec > 15) { g->text = ""; return; }
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%.*e", prec, v);
+            std::string s(buf);
+            // 上游口径：尾零裁剪（无位数参）；保留尾零（有位数参）
+            if (a.size() < 2) {
+                size_t dot = s.find('.');
+                if (dot != std::string::npos) {
+                    size_t epos = s.find('e', dot);
+                    size_t end = (epos == std::string::npos) ? s.size() : epos;
+                    while (end > dot + 1 && s[end - 1] == '0') --end;
+                    s = s.substr(0, end) + (epos == std::string::npos ? "" : s.substr(epos));
+                }
+            }
+            g->text = s;
+        };
+        t->update();
+        made = std::move(t);
+        return true;
+    }
+    if ((cmdLower == "verticaltext" || cmdLower == "rotatetext")
+        && a.size() >= 1 && a[0].size() >= 2 && a[0].front() == '"') {
+        auto t = std::make_unique<GeoText>();
+        t->cmdName = cmdLower == "verticaltext" ? "VerticalText" : "RotateText";
+        t->cmdArgs = a;
+        const std::string body = a[0].substr(1, a[0].size() - 2);
+        double deg = 90.0;
+        if (cmdLower == "rotatetext") {
+            if (a.size() < 2) { lastError = "RotateText 需要 (文本, 角度)"; made = nullptr; return true; }
+            Expr e;
+            std::string err;
+            double av = 0;
+            if (!e.parse(a[1], err) || !std::isfinite(av = e.eval(0.0))) {
+                lastError = "RotateText 角度须为数值";
+                made = nullptr;
+                return true;
+            }
+            deg = av;
+        }
+        if (cmdLower == "verticaltext" && a.size() >= 2) {
+            // VerticalText(文本, P)：锚点依附
+            if (GeoPoint *p = lookupPoint(a[1])) {
+                t->anchor = p;
+                t->inputs.push_back(p);
+            }
+        }
+        t->text = "\\rotatebox{" + FormatNum(deg) + "}{" + body + "}";
+        t->isLaTeX = true;
+        t->update();
+        made = std::move(t);
+        return true;
+    }
+    if (cmdLower == "ordinal" && a.size() == 1) {
+        auto t = std::make_unique<GeoText>();
+        t->cmdName = "Ordinal";
+        t->cmdArgs = a;
+        Expr e;
+        std::string err;
+        double nv = 0;
+        if (!e.parse(a[0], err) || e.containsX()
+            || !std::isfinite(nv = e.eval(0.0))) {
+            lastError = "Ordinal 参数须为数值";
+            made = nullptr;
+            return true;
+        }
+        const long long n = llround(nv);
+        if (nv < 0 || std::fabs(nv - n) > 1e-9) {
+            lastError = "Ordinal 须为非负整数";
+            made = nullptr;
+            return true;
+        }
+        // 英文序数（上游 Locale getOrdinalNumber 口径）
+        const int ones = (int)(n % 100), tens = (int)(n / 10 % 10);
+        const std::string suffix = (ones >= 11 && ones <= 13) ? "th"
+            : (ones % 10 == 1 ? "st" : ones % 10 == 2 ? "nd" : ones % 10 == 3 ? "rd" : "th");
+        t->text = std::to_string(n) + suffix;
+        t->update();
+        made = std::move(t);
+        return true;
+    }
+    if (cmdLower == "replaceall" && a.size() == 3
+        && a[0].size() >= 2 && a[0].front() == '"') {
+        auto t = std::make_unique<GeoText>();
+        t->cmdName = "ReplaceAll";
+        t->cmdArgs = a;
+        const std::string src = a[0].substr(1, a[0].size() - 2);
+        std::string match = a[1], repl = a[2];
+        if (match.size() >= 2 && match.front() == '"' && match.back() == '"') {
+            match = match.substr(1, match.size() - 2);
+        }
+        if (repl.size() >= 2 && repl.front() == '"' && repl.back() == '"') {
+            repl = repl.substr(1, repl.size() - 2);
+        }
+        const std::string out = [&] {
+            std::string r;
+            size_t pos = 0;
+            while (true) {
+                const size_t p = src.find(match, pos);
+                if (p == std::string::npos) { r += src.substr(pos); break; }
+                r += src.substr(pos, p - pos) + repl;
+                pos = p + match.size();
+            }
+            return r;
+        }();
+        t->text = out;
+        t->update();
+        made = std::move(t);
+        return true;
+    }
+    // LetterToUnicode(单字符文本) → 码点数值；长度≠1（码点口径）→ 拒绝
+    if (cmdLower == "lettertounicode" && a.size() == 1
+        && a[0].size() >= 2 && a[0].front() == '"') {
+        const std::string body = a[0].substr(1, a[0].size() - 2);
+        unsigned cp = 0;
+        size_t len = 0;
+        if (body.size() >= 1) {
+            cp = (unsigned char)body[0];
+            if (cp < 0x80) len = 1;
+            else if ((cp & 0xE0) == 0xC0 && body.size() >= 2) {
+                cp = ((cp & 0x1F) << 6) | ((unsigned char)body[1] & 0x3F);
+                len = 2;
+            } else if ((cp & 0xF0) == 0xE0 && body.size() >= 3) {
+                cp = ((cp & 0x0F) << 12) | (((unsigned char)body[1] & 0x3F) << 6)
+                     | ((unsigned char)body[2] & 0x3F);
+                len = 3;
+            } else if ((cp & 0xF8) == 0xF0 && body.size() >= 4) {
+                cp = ((cp & 0x07) << 18) | (((unsigned char)body[1] & 0x3F) << 12)
+                     | (((unsigned char)body[2] & 0x3F) << 6) | ((unsigned char)body[3] & 0x3F);
+                len = 4;
+            }
+        }
+        if (len == 0 || body.size() != len) {
+            lastError = "LetterToUnicode 需要单字符文本";
+            made = nullptr;
+            return true;
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        n->value = (double)cp;
+        n->cmdName = "LetterToUnicode";
+        n->cmdArgs = a;
+        n->update();
+        made = std::move(n);
+        return true;
+    }
+    // TextToUnicode(文本) → 码点数值列表
+    if (cmdLower == "texttounicode" && a.size() == 1
+        && a[0].size() >= 2 && a[0].front() == '"') {
+        const std::string body = a[0].substr(1, a[0].size() - 2);
+        auto out = std::make_unique<GeoList>();
+        out->cmdName = "TextToUnicode";
+        out->cmdArgs = a;
+        // 上游 Java charAt = UTF-16 码元（BMP 内即码点值）——按 UTF-8 解码
+        // 码点（代理对取高码元近似口径，BMP 全覆盖）
+        for (size_t i = 0; i < body.size();) {
+            unsigned cp = (unsigned char)body[i];
+            if (cp < 0x80) {
+                out->values.push_back((double)cp);
+                ++i;
+            } else if ((cp & 0xE0) == 0xC0 && i + 1 < body.size()) {
+                cp = ((cp & 0x1F) << 6) | (unsigned char)body[i + 1] & 0x3F;
+                out->values.push_back((double)cp);
+                i += 2;
+            } else if ((cp & 0xF0) == 0xE0 && i + 2 < body.size()) {
+                cp = ((cp & 0x0F) << 12) | (((unsigned char)body[i + 1] & 0x3F) << 6)
+                     | ((unsigned char)body[i + 2] & 0x3F);
+                out->values.push_back((double)cp);
+                i += 3;
+            } else if ((cp & 0xF8) == 0xF0 && i + 3 < body.size()) {
+                cp = ((cp & 0x07) << 18) | (((unsigned char)body[i + 1] & 0x3F) << 12)
+                     | (((unsigned char)body[i + 2] & 0x3F) << 6) | ((unsigned char)body[i + 3] & 0x3F);
+                out->values.push_back((double)cp);
+                i += 4;
+            } else {
+                out->values.push_back((double)cp);
+                ++i;
+            }
+        }
+        out->update();
+        made = std::move(out);
+        return true;
+    }
+    // UnicodeToLetter(数值) → 单字符文本（码点口径，UTF-8 编码输出）
+    if (cmdLower == "unicodetoletter" && a.size() == 1) {
+        Expr e;
+        std::string err;
+        double nv = 0;
+        if (!e.parse(a[0], err) || !std::isfinite(nv = e.eval(0.0))) {
+            lastError = "UnicodeToLetter 参数须为数值";
+            made = nullptr;
+            return true;
+        }
+        if (nv < 0 || nv > 65535 || std::fabs(nv - std::round(nv)) > 1e-9) {
+            lastError = "UnicodeToLetter 须为 0..65535 整数码点";
+            made = nullptr;
+            return true;
+        }
+        auto t = std::make_unique<GeoText>();
+        t->cmdName = "UnicodeToLetter";
+        t->cmdArgs = a;
+        t->text = [](unsigned cp) {
+            std::string s;
+            if (cp < 0x80) {
+                s += (char)cp;
+            } else if (cp < 0x800) {
+                s += (char)(0xC0 | (cp >> 6));
+                s += (char)(0x80 | (cp & 0x3F));
+            } else {
+                s += (char)(0xE0 | (cp >> 12));
+                s += (char)(0x80 | ((cp >> 6) & 0x3F));
+                s += (char)(0x80 | (cp & 0x3F));
+            }
+            return s;
+        }((unsigned)std::round(nv));
+        t->update();
+        made = std::move(t);
+        return true;
+    }
+    // UnicodeToText(数值列表) → 拼接文本（码点口径，逐码点 UTF-8 编码）
+    if (cmdLower == "unicodetotext" && a.size() == 1) {
+        GeoList *L = dynamic_cast<GeoList *>(lookup(a[0]));
+        if (!L) { lastError = "UnicodeToText 需要数值列表"; made = nullptr; return true; }
+        auto t = std::make_unique<GeoText>();
+        t->cmdName = "UnicodeToText";
+        t->cmdArgs = a;
+        t->calc = [L](GeoText *g) {
+            std::string s;
+            for (double v : L->values) {
+                if (!std::isfinite(v) || v < 0 || v > 65535
+                    || std::fabs(v - std::round(v)) > 1e-9) {
+                    continue;   // 上游非整数码点静默跳过
+                }
+                const unsigned cp = (unsigned)std::round(v);
+                if (cp < 0x80) {
+                    s += (char)cp;
+                } else if (cp < 0x800) {
+                    s += (char)(0xC0 | (cp >> 6));
+                    s += (char)(0x80 | (cp & 0x3F));
+                } else if (cp < 0x10000) {
+                    s += (char)(0xE0 | (cp >> 12));
+                    s += (char)(0x80 | ((cp >> 6) & 0x3F));
+                    s += (char)(0x80 | (cp & 0x3F));
+                } else {
+                    s += (char)(0xF0 | (cp >> 18));
+                    s += (char)(0x80 | ((cp >> 12) & 0x3F));
+                    s += (char)(0x80 | ((cp >> 6) & 0x3F));
+                    s += (char)(0x80 | (cp & 0x3F));
+                }
+            }
+            g->text = s;
+        };
+        t->inputs.push_back(L);
+        t->update();
+        made = std::move(t);
+        return true;
+    }
     // Element(M, i, j)（1.0.7.6 二维寻址）：矩阵第 i 行 j 列元素 → 数值
     //（依随矩阵；越界/非矩阵拒绝。1 起下标口径同单参 Element，序号收数或
     // 数值对象现值）
