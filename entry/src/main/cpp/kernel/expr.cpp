@@ -293,9 +293,12 @@ bool FnArity(const std::string &n, int &lo, int &hi)
 
 } // namespace
 
-// 命令调用名判定（六十九包②）：tryCommand 分发链全量小写名（1.6.2 全量
-// 同步：356 分支名 + 表达式级保留项，min/max 除外——两数形式回落表达式
-// 路径，入表会让嵌套数值实参被实化拦截失败）。表达式解析遇 Name( 命中
+// 命令调用名判定（六十九包②）：tryCommand 分发链全量小写名（1.6.3 全量
+// 同步：391 分支名 + 表达式级保留项，min/max 除外——两数形式回落表达式
+// 路径，入表会让嵌套数值实参被实化拦截失败）。1.6.3 新增 17 名（统计分解
+// 族 meanx/meany/sdx/sdy/samplesdx/samplesdy/sigmaxx/sigmaxy/sigmayy、
+// fitlinex/fitliney/fitimplicit、zipf、inversezipf/inversepascal/
+// inversehypergeometric/inversebinomialminimumtrials）。表达式解析遇 Name( 命中
 // 此表时不再报「未知函数」，改报命令语义的专用文案（命令不可嵌入表达式/
 // 作为对象引用参与运算）——「Integral(x,1,6)x 在 Integral 右边插字符」类
 // 编辑破坏的报错从误导的「未知函数」改为可理解提示。
@@ -322,22 +325,23 @@ bool IsCommandCallName(const std::string &n)
         "divisors", "divisorssum", "dodecahedron", "dot", "dotplot", "drop",
         "eccentricity", "element", "ellipse", "erlang", "excentricity", "expand",
         "exponential", "extremum", "factor", "factors", "fdistribution", "first",
-        "firstaxis", "firstaxislength", "fit", "fitexp", "fitgrowth", "fitline",
-        "fitlog", "fitlogistic", "fitpoly", "fitpow", "fitsin", "flatten",
+        "firstaxis", "firstaxislength", "fit", "fitexp", "fitgrowth", "fitimplicit",
+        "fitline", "fitlinex", "fitliney", "fitlog", "fitlogistic", "fitpoly", "fitpow", "fitsin", "flatten",
         "floor", "focus", "formulatext", "fractiontext", "frequency", "frequencypolygon",
         "frequencytable", "frombase", "function", "gamma", "geometricmean", "harmonicmean",
         "histogram", "histogramright", "hyperbola", "hypergeometric", "icosahedron", "identity",
         "if", "im", "image", "implicitcurve", "implicitderivative", "incircle",
         "indexof", "infinitecone", "infinitecylinder", "inflectionpoint", "insert", "integral",
         "integralbetween", "interiorangles", "intersect", "intersectcircle", "intersection", "intersectionpaths",
-        "inversebeta", "inversebinomial", "inversecauchy", "inversechisquared", "inverseerlang", "inverseexponential",
-        "inversefdistribution", "inversegamma", "inverselogistic", "inverselognormal", "inversenormal", "inversepoisson",
-        "inversetdistribution", "inversetriangular", "inverseuniform", "inverseweibull", "invert", "isdefined",
+        "inversebeta", "inversebinomial", "inversebinomialminimumtrials", "inversecauchy", "inversechisquared", "inverseerlang", "inverseexponential",
+        "inversefdistribution", "inversegamma", "inversehypergeometric", "inverselogistic", "inverselognormal", "inversenormal",
+        "inversepascal", "inversepoisson", "inversetdistribution", "inversetriangular", "inverseuniform", "inverseweibull",
+        "inversezipf", "invert", "isdefined",
         "isfactored", "isinregion", "isinteger", "iteration", "iterationlist", "join",
         "keepif", "last", "leftside", "leftsum", "length", "limit",
         "limitabove", "limitbelow", "line", "lineareccentricity", "linebisector", "linegraph",
         "locus", "logistic", "lognormal", "lowersum", "mad", "majoraxis",
-        "matrixrank", "maximize", "mean", "median", "midpoint", "minimize",
+        "matrixrank", "maximize", "mean", "meanx", "meany", "median", "midpoint", "minimize",
         "minoraxis", "mirror", "mode", "mulc", "nderivative", "nextprime",
         "normal", "normalquantileplot", "nthroot", "numerator", "octahedron", "ordinalrank",
         "orthocenter", "orthogonalline", "orthogonalplane", "orthogonalvector", "osculatingcircle", "parabola",
@@ -352,9 +356,9 @@ bool IsCommandCallName(const std::string &n)
         "removablediscontinuity", "remove", "removeablediscontinuity", "removeundefined", "renametool", "residualplot",
         "reverse", "revolve", "rightside", "root", "rootlist", "rootmeansquare",
         "roots", "rotate", "row", "rsquare", "sample", "samplesd",
-        "samplevariance", "scatterplot", "sd", "secondaxis", "secondaxislength", "sector",
+        "samplesdx", "samplesdy", "samplevariance", "scatterplot", "sd", "sdx", "sdy", "secondaxis", "secondaxislength", "sector",
         "segment", "semicircle", "semimajoraxislength", "semiminoraxislength", "sequence", "shear",
-        "shuffle", "sigmadx", "sigmady", "sigmax", "sigmay", "simplify",
+        "shuffle", "sigmadx", "sigmady", "sigmax", "sigmaxx", "sigmaxy", "sigmay", "sigmayy", "simplify",
         "slider", "slope", "slopefield", "solve", "solveode", "sort",
         "spearman", "sphere", "sphericaldistance", "spline", "split", "sqrtc",
         "startanimation", "stemplot", "stepgraph", "stickgraph", "stopanimation", "stretch",
@@ -365,7 +369,7 @@ bool IsCommandCallName(const std::string &n)
         "triangular", "ttest", "ttest2", "ttestpaired", "turningpoint", "type",
         "uniform", "union", "unique", "unitorthogonalvector", "unitperpendicularvector", "unitvector",
         "uppersum", "variance", "vector", "vertex", "volume", "weibull",
-        "zip", "zmean2estimate", "zmean2test", "zmeanestimate", "zmeantest", "zproportion2estimate",
+        "zip", "zipf", "zmean2estimate", "zmean2test", "zmeanestimate", "zmeantest", "zproportion2estimate",
         "zproportion2test", "zproportionestimate", "zproportiontest",
         "if"   // 表达式级 If(条件,则,否则)：防快捷建点改写劫持（If(2>1,3)）
     };

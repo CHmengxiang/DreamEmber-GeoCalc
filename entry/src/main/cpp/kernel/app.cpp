@@ -19144,6 +19144,174 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         return true;
     }
 
+    // 1.6.3 FitLineX/FitLineY：x-on-y / y-on-x 最小二乘直线（上游
+    // AlgoFitLineX/AlgoFitLineY 同式：Sxy/Syy 消除除法的系数形）。单参点
+    // 列表（与 FitLine 同形态；上游 CmdFitLineX/Y 仅收点列表）。
+    if ((cmdLower == "fitlinex" || cmdLower == "fitliney") && a.size() == 1) {
+        bool litX = false;
+        GeoList *Lp = listArg(a[0], litX, true);
+        if (!Lp) { made = nullptr; return true; }   // listArg 已给文案
+        if (!Lp->isPointList()) {
+            lastError = "FitLineX/FitLineY 需要点列表";
+            made = nullptr; return true;
+        }
+        auto l = std::make_unique<GeoLine>();
+        l->mode = GeoLine::Mode::Fixed;
+        l->cmdName = cmdLower == "fitlinex" ? "FitLineX" : "FitLineY";
+        l->cmdArgs = a;
+        const bool xOnY = cmdLower == "fitlinex";
+        // 上游 size<=1 → setUndefined；我方显式拒绝（点列表为空/单点）
+        if (Lp->points.size() < 2) {
+            lastError = "FitLineX/FitLineY 需要至少 2 个数据点";
+            made = nullptr; return true;
+        }
+        l->calc = [Lp, xOnY](GeoLine *g) {
+            std::vector<double> xs, ys;
+            for (const auto &q : Lp->points) {
+                xs.push_back(q.first);
+                ys.push_back(q.second);
+            }
+            const size_t n = xs.size();
+            double sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
+            for (size_t i = 0; i < n; ++i) {
+                sx += xs[i]; sy += ys[i];
+                sxx += xs[i] * xs[i];
+                syy += ys[i] * ys[i];
+                sxy += xs[i] * ys[i];
+            }
+            const double Sxy = sxy - sx * sy / (double)n;
+            const double Sxx = sxx - sx * sx / (double)n;
+            const double Syy = syy - sy * sy / (double)n;
+            const double mux = sx / (double)n, muy = sy / (double)n;
+            if (xOnY) {
+                // (x−mux) = (Syy/Sxy)(y−muy) → −Syy·x + Sxy·y = Sxy·muy − Syy·mux
+                if (fabs(Sxy) < 1e-12) {
+                    // y 全同：x on y 退化为水平线 y = muy
+                    g->a = 0; g->b = 1; g->c = muy;
+                    return;
+                }
+                g->a = -Syy; g->b = Sxy; g->c = Sxy * muy - Syy * mux;
+            } else {
+                if (fabs(Sxx) < 1e-12) {
+                    // x 全同：竖直直线 x = mux（同 FitLine 退化口径）
+                    g->a = 1; g->b = 0; g->c = mux;
+                    g->verticalConst = true;
+                    return;
+                }
+                g->a = Sxy; g->b = -Sxx; g->c = Sxy * mux - Sxx * muy;
+            }
+        };
+        if (!litX) l->inputs = { Lp };
+        l->update();
+        made = std::move(l);
+        return true;
+    }
+
+    // 1.6.3 FitImplicit(点列表, 阶) → 隐式多项式拟合曲线（上游
+    // AlgoFitImplicit：SVD 最小二乘求零空间系数）。我方无 GeoImplicit 对象，
+    // 按 ImplicitCurve 同口径出 GeoLocus 网格扫描：正规方程 AᵀA 最小特征
+    // 向量（移位幂迭代）得系数，[-10,10]² 步长 0.2 等值跨越采样。数据点不足
+    // 阶数自由度（n < (order+1)(order+2)/2）拒绝。
+    if (cmdLower == "fitimplicit" && a.size() == 2) {
+        bool litP = false;
+        GeoList *Lp = listArg(a[0], litP, true);
+        if (!Lp) { made = nullptr; return true; }
+        if (!Lp->isPointList()) {
+            lastError = "FitImplicit 需要点列表";
+            made = nullptr; return true;
+        }
+        Expr eOrd; std::string oerr;
+        if (!eOrd.parse(a[1], oerr)) {
+            lastError = "FitImplicit 阶数无法解析: " + oerr;
+            made = nullptr; return true;
+        }
+        const double od = eOrd.eval(0.0);
+        if (!(od >= 1 && od <= 6 && od == floor(od))) {
+            lastError = "FitImplicit 阶数须为 1..6 的整数";
+            made = nullptr; return true;
+        }
+        const int order = (int)od;
+        const size_t n = Lp->points.size();
+        const size_t m = (size_t)((order + 1) * (order + 2) / 2);
+        if (n < m) {
+            lastError = "FitImplicit 数据点数不足（需 ≥ " + std::to_string(m) + "）";
+            made = nullptr; return true;
+        }
+        // 单项式基行（i+j ≤ order，行主序同上游 makeMatrixes）
+        std::vector<std::vector<double>> AtA(m, std::vector<double>(m, 0.0));
+        std::vector<std::vector<double>> rows(n, std::vector<double>(m, 0.0));
+        for (size_t r = 0; r < n; ++r) {
+            const double px = Lp->points[r].first, py = Lp->points[r].second;
+            int c = 0;
+            for (int i = 0; i <= order; ++i) {
+                for (int xp = 0; xp <= i; ++xp) {
+                    const int yp = i - xp;
+                    rows[r][c++] = std::pow(px, xp) * std::pow(py, yp);
+                }
+            }
+        }
+        for (size_t r = 0; r < n; ++r) {
+            for (size_t u = 0; u < m; ++u) {
+                if (rows[r][u] == 0.0) continue;
+                for (size_t v = 0; v < m; ++v) AtA[u][v] += rows[r][u] * rows[r][v];
+            }
+        }
+        // 移位幂迭代求最小特征向量（σI − AᵀA 的主特征向量）
+        double sigma = 0;
+        for (size_t u = 0; u < m; ++u) sigma += AtA[u][u];
+        std::vector<double> v(m, 1.0 / std::sqrt((double)m));
+        for (int iter = 0; iter < 200; ++iter) {
+            std::vector<double> w(m, 0.0);
+            for (size_t u = 0; u < m; ++u) {
+                double acc = sigma * v[u];
+                for (size_t t = 0; t < m; ++t) acc -= AtA[u][t] * v[t];
+                w[u] = acc;
+            }
+            double nw = 0;
+            for (double x : w) nw += x * x;
+            if (nw < 1e-300) break;
+            nw = std::sqrt(nw);
+            double dot = 0;
+            for (size_t u = 0; u < m; ++u) dot += v[u] * (w[u] / nw);
+            for (size_t u = 0; u < m; ++u) v[u] = w[u] / nw;
+            if (fabs(dot) > 1.0 - 1e-12) break;
+        }
+        auto lc = std::make_unique<GeoLocus>();
+        lc->cmdName = "FitImplicit"; lc->cmdArgs = a;
+        std::vector<double> coeffs = v;
+        const int ord = order;
+        lc->locusCalc = [coeffs, ord](GeoLocus *L) {
+            L->pts.clear();
+            const double lo = -10, hi = 10, step = 0.2;
+            auto poly = [&](double x, double y) {
+                double acc = 0;
+                int c = 0;
+                for (int i = 0; i <= ord; ++i) {
+                    for (int xp = 0; xp <= i; ++xp) {
+                        const int yp = i - xp;
+                        acc += coeffs[c++] * std::pow(x, xp) * std::pow(y, yp);
+                    }
+                }
+                return acc;
+            };
+            for (double y = lo; y <= hi + 1e-9; y += step) {
+                double prevF = poly(lo, y);
+                for (double x = lo + step; x <= hi + 1e-9; x += step) {
+                    const double curF = poly(x, y);
+                    if (std::isfinite(prevF) && std::isfinite(curF)
+                        && ((prevF <= 0) != (curF <= 0))) {
+                        L->pts.push_back(x); L->pts.push_back(y);
+                    }
+                    prevF = curF;
+                }
+            }
+        };
+        lc->update();
+        if (!litP) lc->inputs = { Lp };
+        made = std::move(lc);
+        return true;
+    }
+
     // 1.0.7.5 Fit/Correlation 数据源规约：双列表形式 (x 列表, y 列表) 照旧；
     // 单参点列表形式 FitPoly(pts, 阶) / FitExp·FitGrowth·FitLog·FitPow·
     // FitSin·FitLogistic·CorrelationCoefficient(pts) 经 FitSrc 直读点列表
@@ -20735,6 +20903,183 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
             return true;
         }
     }
+    // Zipf(N, s, x[, cumulative])：P(X=k)=k^(−s)/H(N,s)，CDF=Σ_{k≤x}
+    // 1.6.3：分布本体（commons-math3 ZipfDistribution 同式；2 参柱状图
+    // 形态我方无分布柱状图对象，明确拒绝）
+    if (cmdLower == "zipf") {
+        // 上游 CmdZipf：数值形态恒 4 参（N, s, x, 累积布尔）；2/3 参为
+        // 柱状图形态（我方无分布柱状图对象，明确拒绝）
+        if (a.size() != 4) {
+            lastError = "Zipf 需要（元素数N, 指数s, x, 累积布尔）";
+            made = nullptr; return true;
+        }
+        NumRefExpr bN, bS, bX;
+        std::vector<GeoNumeric *> ndeps;
+        if (!numRefArg(a[0], bN, ndeps) || !numRefArg(a[1], bS, ndeps)
+            || !numRefArg(a[2], bX, ndeps)) {
+            lastError = "Zipf 参数须为数或数值对象"; made = nullptr; return true;
+        }
+        bool cum = true;
+        if (a.size() == 4) {
+            std::string low;
+            for (char ch : a[3]) low += (char)tolower((unsigned char)ch);
+            if (low == "true") cum = true;
+            else if (low == "false") cum = false;
+            else { lastError = "Zipf 累积参数须为 true/false"; made = nullptr; return true; }
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        n->cmdName = "Zipf"; n->cmdArgs = a;
+        n->cmd = "Zipf(" + a[0] + ", " + a[1] + ", " + a[2] + ", " + a[3] + ")";
+        n->calc = [bN, bS, bX, cum]() -> double {
+            const double N = bN.evalNow(), s = bS.evalNow(), x = bX.evalNow();
+            if (!(N >= 1 && N == floor(N) && s > 0)) return NAN;
+            double H = 0;
+            for (long long k = 1; k <= (long long)N; ++k) H += std::pow((double)k, -s);
+            if (!(H > 0)) return NAN;
+            if (cum) {
+                long long xi = (long long)std::floor(x + 1e-9);
+                if (xi < 1) return 0.0;
+                if (xi >= (long long)N) return 1.0;
+                double acc = 0;
+                for (long long k = 1; k <= xi; ++k) acc += std::pow((double)k, -s);
+                return std::min(1.0, acc / H);
+            }
+            const long long xi = (long long)std::round(x);
+            if (xi < 1 || xi > (long long)N) return NAN;
+            return std::pow((double)xi, -s) / H;
+        };
+        for (GeoNumeric *d : ndeps) n->inputs.push_back(d);
+        n->update();
+        made = std::move(n);
+        return true;
+    }
+    // InverseZipf(N, s, p) → 最小 k 使 CDF(k) ≥ p
+    if (cmdLower == "inversezipf" && a.size() == 3) {
+        NumRefExpr bN, bS, bP;
+        std::vector<GeoNumeric *> ndeps;
+        if (!numRefArg(a[0], bN, ndeps) || !numRefArg(a[1], bS, ndeps)
+            || !numRefArg(a[2], bP, ndeps)) {
+            lastError = "InverseZipf 参数须为数或数值对象"; made = nullptr; return true;
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        n->cmdName = "InverseZipf"; n->cmdArgs = a;
+        n->cmd = "InverseZipf(" + a[0] + ", " + a[1] + ", " + a[2] + ")";
+        n->calc = [bN, bS, bP]() -> double {
+            const double N = bN.evalNow(), s = bS.evalNow(), p = bP.evalNow();
+            if (!(N >= 1 && N == floor(N) && s > 0 && p >= 0 && p <= 1)) return NAN;
+            double H = 0;
+            for (long long k = 1; k <= (long long)N; ++k) H += std::pow((double)k, -s);
+            double acc = 0;
+            for (long long k = 1; k <= (long long)N; ++k) {
+                acc += std::pow((double)k, -s);
+                if (acc / H >= p) return (double)k;
+            }
+            return (double)(long long)N;
+        };
+        for (GeoNumeric *d : ndeps) n->inputs.push_back(d);
+        n->update();
+        made = std::move(n);
+        return true;
+    }
+    // InversePascal(r, p, P) → 最小 k 使 P(X≤k) ≥ P；无 k（p=1 边界）
+    // 时返回 r（上游 result ≥ Integer.MAX_VALUE → param 口径）
+    if (cmdLower == "inversepascal" && a.size() == 3) {
+        NumRefExpr br, bp, bP;
+        std::vector<GeoNumeric *> ndeps;
+        if (!numRefArg(a[0], br, ndeps) || !numRefArg(a[1], bp, ndeps)
+            || !numRefArg(a[2], bP, ndeps)) {
+            lastError = "InversePascal 参数须为数或数值对象"; made = nullptr; return true;
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        n->cmdName = "InversePascal"; n->cmdArgs = a;
+        n->cmd = "InversePascal(" + a[0] + ", " + a[1] + ", " + a[2] + ")";
+        n->calc = [br, bp, bP]() -> double {
+            const double r = br.evalNow(), p = bp.evalNow(), P = bP.evalNow();
+            if (!(r >= 1 && r == floor(r) && p >= 0 && p <= 1 && P >= 0 && P <= 1)) return NAN;
+            double acc = 0;
+            for (long long k = 0; k <= 1000000; ++k) {
+                double comb = exp(lgamma(k + r) - lgamma(k + 1) - lgamma(r));
+                acc += comb * std::pow(p, r) * std::pow(1 - p, (double)k);
+                if (acc >= P) return (double)k;
+            }
+            return r;   // 上游 MAX_VALUE → param 口径
+        };
+        for (GeoNumeric *d : ndeps) n->inputs.push_back(d);
+        n->update();
+        made = std::move(n);
+        return true;
+    }
+    // InverseHypergeometric(N, K, n, p) → 最小 x 使 P(X≤x) ≥ p
+    if (cmdLower == "inversehypergeometric" && a.size() == 4) {
+        NumRefExpr bN, bK, bn, bP;
+        std::vector<GeoNumeric *> ndeps;
+        if (!numRefArg(a[0], bN, ndeps) || !numRefArg(a[1], bK, ndeps)
+            || !numRefArg(a[2], bn, ndeps) || !numRefArg(a[3], bP, ndeps)) {
+            lastError = "InverseHypergeometric 参数须为数或数值对象"; made = nullptr; return true;
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        n->cmdName = "InverseHypergeometric"; n->cmdArgs = a;
+        n->cmd = "InverseHypergeometric(" + a[0] + ", " + a[1] + ", " + a[2] + ", " + a[3] + ")";
+        n->calc = [bN, bK, bn, bP]() -> double {
+            const double N = bN.evalNow(), K = bK.evalNow(), n = bn.evalNow(), p = bP.evalNow();
+            if (!(N >= 1 && K >= 0 && K <= N && n >= 0 && n <= N && p >= 0 && p <= 1)) return NAN;
+            const long long lo = std::max(0LL, (long long)(n - (N - K)));
+            const long long hi = std::min((long long)K, (long long)n);
+            double acc = 0;
+            for (long long x = lo; x <= hi; ++x) {
+                acc += exp(lgamma(K+1)-lgamma(x+1)-lgamma(K-x+1)
+                        + lgamma(N-K+1)-lgamma(n-x+1)-lgamma(N-K-n+x+1)
+                        - lgamma(N+1)+lgamma(n+1)+lgamma(N-n+1));
+                if (acc >= p) return (double)x;
+            }
+            return (double)hi;
+        };
+        for (GeoNumeric *d : ndeps) n->inputs.push_back(d);
+        n->update();
+        made = std::move(n);
+        return true;
+    }
+    // InverseBinomialMinimumTrials(P, p, n) → 最小 c 使
+    // BinomCDF(min(c,10000); n, p) ≤ P（上游 countCumulativeProbabilityAccepted）
+    if (cmdLower == "inversebinomialminimumtrials" && a.size() == 3) {
+        NumRefExpr bP, bp, bn;
+        std::vector<GeoNumeric *> ndeps;
+        if (!numRefArg(a[0], bP, ndeps) || !numRefArg(a[1], bp, ndeps)
+            || !numRefArg(a[2], bn, ndeps)) {
+            lastError = "InverseBinomialMinimumTrials 参数须为数或数值对象"; made = nullptr; return true;
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        n->cmdName = "InverseBinomialMinimumTrials"; n->cmdArgs = a;
+        n->cmd = "InverseBinomialMinimumTrials(" + a[0] + ", " + a[1] + ", " + a[2] + ")";
+        n->calc = [bP, bp, bn]() -> double {
+            const double P = bP.evalNow(), p = bp.evalNow(), n = bn.evalNow();
+            if (!(p >= 0 && p <= 1 && P >= 0 && P <= 1 && n >= 0 && n == floor(n))) return NAN;
+            long long trials = std::min((long long)std::round(n), 10000LL);
+            auto binomCdf = [&](long long k) {
+                if (k < 0) return 0.0;
+                if (k > trials) k = trials;
+                double acc = 0;
+                for (long long i = 0; i <= k; ++i) {
+                    acc += exp(lgamma(trials+1)-lgamma(i+1)-lgamma(trials-i+1)
+                            + (double)i * log(p) + (double)(trials - i) * log1p(-p));
+                }
+                return acc;
+            };
+            long long c = 0;
+            while (c < 10000 && binomCdf(c) > P) ++c;
+            return (double)c;
+        };
+        for (GeoNumeric *d : ndeps) n->inputs.push_back(d);
+        n->update();
+        made = std::move(n);
+        return true;
+    }
+
 
     // Inverse 分布族（InverseUniform/InverseTriangular/InverseExponential/
     // InverseLogistic/InverseChiSquared/InverseTDistribution/InverseFDistribution/
@@ -20742,91 +21087,91 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
     // InverseErlang）→ 分位数 x：P(X≤x)=p
     // 通用参数：InverseX(..., p) 或 InverseX(..., a, b, p) 等 → 数值
     if (cmdLower == "inverseuniform" || cmdLower == "inversetriangular"
-        || cmdLower == "inverseexponential" || cmdLower == "inverselogistic"
-        || cmdLower == "inversechisquared" || cmdLower == "inversetdistribution"
-        || cmdLower == "inversefdistribution" || cmdLower == "inverseweibull"
-        || cmdLower == "inversegamma" || cmdLower == "inversebeta"
-        || cmdLower == "inverselognormal" || cmdLower == "inversecauchy"
-        || cmdLower == "inverseerlang") {
-        // 分位数求解：二分法 / 正态近似
-        // 简化实现：二分求 CDF⁻¹
-        auto invSolve = [](double (*cdf)(double, double, double, double),
-                          double p, double a, double b, double c) -> double {
-            // 二分求 x 使 cdf(a,b,c,x) = p
-            // 端点非有限（负定义域分布 x≥0 在 lo<0 处 NAN）→ 自动校正
-            double lo = -100, hi = 100;
-            double flo = cdf(a, b, c, lo), fhi = cdf(a, b, c, hi);
-            if (!std::isfinite(flo)) { lo = 0; flo = cdf(a, b, c, lo); }
-            if (!std::isfinite(fhi)) { hi = 1000; fhi = cdf(a, b, c, hi); }
-            if (!std::isfinite(flo) || !std::isfinite(fhi)) return NAN;
-            if (p <= flo) return lo;
-            if (p >= fhi) return hi;
-            for (int i = 0; i < 200; ++i) {
-                double mid = (lo + hi) / 2;
-                double fm = cdf(a, b, c, mid);
-                if (!std::isfinite(fm)) return NAN;
-                if (fm < p) lo = mid; else hi = mid;
-                if (hi - lo < 1e-10 * (1 + fabs(lo))) break;
-            }
-            return (lo + hi) / 2;
-        };
-        // 各分布映射
-        struct InvDef { const char *name; double (*cdf)(double,double,double,double); int nParams; };
-        static const InvDef invDefs[] = {
-            {"inverseuniform", [](double a, double b, double _c, double x) { return UniformCdf(a, b, x); }, 2},
-            {"inversetriangular", [](double a, double b, double c, double x) { return TriangularCdf(a, b, c, x); }, 3},
-            {"inverseexponential", [](double lam, double _b, double _c, double x) { return x < 0 ? 0.0 : 1.0 - exp(-lam * x); }, 1},
-            {"inverselogistic", [](double mu, double s, double _c, double x) { return LogisticCdf(mu, s, x); }, 2},
-            {"inversechisquared", [](double df, double _b, double _c, double x) { return ChiSqCdf(x, df); }, 1},
-            {"inversetdistribution", [](double df, double _b, double _c, double x) { return TDistCdf(x, df); }, 1},
-            {"inversefdistribution", [](double d1, double d2, double _c, double x) { return FDistCdf(x, d1, d2); }, 2},
-            {"inverseweibull", [](double lambda, double k, double _c, double x) { return WeibullCdf(lambda, k, x); }, 2},
-            {"inversegamma", [](double k, double theta, double _c, double x) { return GammaCdf(x, k, theta); }, 2},
-            {"inversebeta", [](double a, double b, double _c, double x) { return BetaCdf(x, a, b); }, 2},
-            {"inverselognormal", [](double mu, double sd, double _c, double x) { return LogNormalCdf(mu, sd, x); }, 2},
-            {"inversecauchy", [](double x0, double gamma, double _c, double x) { return CauchyCdf(x0, gamma, x); }, 2},
-            {"inverseerlang", [](double k, double lam, double _c, double x) { return GammaCdf(x, k, 1.0 / lam); }, 2},
-        };
-        const InvDef *def = nullptr;
-        for (const auto &d : invDefs) {
-            if (cmdLower == d.name) { def = &d; break; }
-        }
-        if (!def) { made = nullptr; return true; }
-        // 参数：前 nParams 个分布参数 + p
-        if ((int)a.size() < def->nParams + 1) {
-            lastError = std::string(def->name) + " 参数不足";
-            made = nullptr; return true;
-        }
-        std::array<NumRefExpr, 4> params;
-        std::vector<GeoNumeric *> ndeps;
-        for (int i = 0; i < def->nParams + 1 && i < 4; ++i) {
-            if (!numRefArg(a[i], params[i], ndeps)) {
-                lastError = std::string(def->name) + " 参数须为数或数值对象";
-                made = nullptr; return true;
-            }
-        }
-        auto n = std::make_unique<GeoNumeric>();
-        n->isFree = false;
-        // 命令名大写
-        std::string capName = def->name;
-        capName[0] = toupper((unsigned char)capName[0]);
-        for (size_t i = 1; i < capName.size(); ++i)
-            if (capName[i] == ' ' || capName[i] == '\t') capName[i] = toupper((unsigned char)capName[i]);
-        n->cmdName = capName; n->cmdArgs = a;
-        n->cmd = capName + "(";
-        for (size_t i = 0; i < a.size(); ++i) n->cmd += (i ? ", " : "") + a[i];
-        n->cmd += ")";
-        // params 按值捕获（悬垂指针修复）
-        n->calc = [params, invSolve, def]() -> double {
-            double v[4];
-            for (int i = 0; i < def->nParams + 1 && i < 4; ++i) v[i] = params[i].evalNow();
-            double p = v[def->nParams];
-            return invSolve(def->cdf, p, v[0], v[1], v[2]);
-        };
-        for (GeoNumeric *d : ndeps) n->inputs.push_back(d);
-        n->update();
-        made = std::move(n);
-        return true;
+    || cmdLower == "inverseexponential" || cmdLower == "inverselogistic"
+    || cmdLower == "inversechisquared" || cmdLower == "inversetdistribution"
+    || cmdLower == "inversefdistribution" || cmdLower == "inverseweibull"
+    || cmdLower == "inversegamma" || cmdLower == "inversebeta"
+    || cmdLower == "inverselognormal" || cmdLower == "inversecauchy"
+    || cmdLower == "inverseerlang") {
+    // 分位数求解：二分法 / 正态近似
+    // 简化实现：二分求 CDF⁻¹
+    auto invSolve = [](double (*cdf)(double, double, double, double),
+                  double p, double a, double b, double c) -> double {
+    // 二分求 x 使 cdf(a,b,c,x) = p
+    // 端点非有限（负定义域分布 x≥0 在 lo<0 处 NAN）→ 自动校正
+    double lo = -100, hi = 100;
+    double flo = cdf(a, b, c, lo), fhi = cdf(a, b, c, hi);
+    if (!std::isfinite(flo)) { lo = 0; flo = cdf(a, b, c, lo); }
+    if (!std::isfinite(fhi)) { hi = 1000; fhi = cdf(a, b, c, hi); }
+    if (!std::isfinite(flo) || !std::isfinite(fhi)) return NAN;
+    if (p <= flo) return lo;
+    if (p >= fhi) return hi;
+    for (int i = 0; i < 200; ++i) {
+        double mid = (lo + hi) / 2;
+        double fm = cdf(a, b, c, mid);
+        if (!std::isfinite(fm)) return NAN;
+        if (fm < p) lo = mid; else hi = mid;
+        if (hi - lo < 1e-10 * (1 + fabs(lo))) break;
+    }
+    return (lo + hi) / 2;
+    };
+    // 各分布映射
+    struct InvDef { const char *name; double (*cdf)(double,double,double,double); int nParams; };
+    static const InvDef invDefs[] = {
+    {"inverseuniform", [](double a, double b, double _c, double x) { return UniformCdf(a, b, x); }, 2},
+    {"inversetriangular", [](double a, double b, double c, double x) { return TriangularCdf(a, b, c, x); }, 3},
+    {"inverseexponential", [](double lam, double _b, double _c, double x) { return x < 0 ? 0.0 : 1.0 - exp(-lam * x); }, 1},
+    {"inverselogistic", [](double mu, double s, double _c, double x) { return LogisticCdf(mu, s, x); }, 2},
+    {"inversechisquared", [](double df, double _b, double _c, double x) { return ChiSqCdf(x, df); }, 1},
+    {"inversetdistribution", [](double df, double _b, double _c, double x) { return TDistCdf(x, df); }, 1},
+    {"inversefdistribution", [](double d1, double d2, double _c, double x) { return FDistCdf(x, d1, d2); }, 2},
+    {"inverseweibull", [](double lambda, double k, double _c, double x) { return WeibullCdf(lambda, k, x); }, 2},
+    {"inversegamma", [](double k, double theta, double _c, double x) { return GammaCdf(x, k, theta); }, 2},
+    {"inversebeta", [](double a, double b, double _c, double x) { return BetaCdf(x, a, b); }, 2},
+    {"inverselognormal", [](double mu, double sd, double _c, double x) { return LogNormalCdf(mu, sd, x); }, 2},
+    {"inversecauchy", [](double x0, double gamma, double _c, double x) { return CauchyCdf(x0, gamma, x); }, 2},
+    {"inverseerlang", [](double k, double lam, double _c, double x) { return GammaCdf(x, k, 1.0 / lam); }, 2},
+    };
+    const InvDef *def = nullptr;
+    for (const auto &d : invDefs) {
+    if (cmdLower == d.name) { def = &d; break; }
+    }
+    if (!def) { made = nullptr; return true; }
+    // 参数：前 nParams 个分布参数 + p
+    if ((int)a.size() < def->nParams + 1) {
+    lastError = std::string(def->name) + " 参数不足";
+    made = nullptr; return true;
+    }
+    std::array<NumRefExpr, 4> params;
+    std::vector<GeoNumeric *> ndeps;
+    for (int i = 0; i < def->nParams + 1 && i < 4; ++i) {
+    if (!numRefArg(a[i], params[i], ndeps)) {
+        lastError = std::string(def->name) + " 参数须为数或数值对象";
+        made = nullptr; return true;
+    }
+    }
+    auto n = std::make_unique<GeoNumeric>();
+    n->isFree = false;
+    // 命令名大写
+    std::string capName = def->name;
+    capName[0] = toupper((unsigned char)capName[0]);
+    for (size_t i = 1; i < capName.size(); ++i)
+    if (capName[i] == ' ' || capName[i] == '\t') capName[i] = toupper((unsigned char)capName[i]);
+    n->cmdName = capName; n->cmdArgs = a;
+    n->cmd = capName + "(";
+    for (size_t i = 0; i < a.size(); ++i) n->cmd += (i ? ", " : "") + a[i];
+    n->cmd += ")";
+    // params 按值捕获（悬垂指针修复）
+    n->calc = [params, invSolve, def]() -> double {
+    double v[4];
+    for (int i = 0; i < def->nParams + 1 && i < 4; ++i) v[i] = params[i].evalNow();
+    double p = v[def->nParams];
+    return invSolve(def->cdf, p, v[0], v[1], v[2]);
+    };
+    for (GeoNumeric *d : ndeps) n->inputs.push_back(d);
+    n->update();
+    made = std::move(n);
+    return true;
     }
 
     // RandomBinomial(n, p) / RandomPoisson(λ) / RandomDiscrete(list) /
@@ -21474,6 +21819,86 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         if (lit1 || (L2 && lit2)) n->value = dcalc();
         else {
             n->calc = dcalc;   // 1.6.2 补充：命名列表路径漏挂 calc → 恒 0
+            if (L2) n->inputs = { L1, L2 }; else n->inputs = { L1 };
+        }
+        n->update();
+        made = std::move(n);
+        return true;
+    }
+
+    // ---------- 1.6.3 统计单变量分解族（9 命令，上游 AlgoStats2D 口径） ----------
+    // MeanX/MeanY/SDX/SDY/SampleSDX/SampleSDY/SigmaXX/SigmaXY/SigmaYY：
+    // 单参点列表（x/y 分量统计，上游主形态）；SigmaXX/XY/YY 与 SD 族另收
+    // 双数值列表（x 列表, y 列表）。总体 SD 口径 ÷N、样本 SD ÷(n−1)
+    //（与上游 STATS_SDX/STATS_SAMPLESDX 同式；SigmaX/Y 已在 1.6.2 就位）
+    if (cmdLower == "meanx" || cmdLower == "meany"
+        || cmdLower == "sdx" || cmdLower == "sdy"
+        || cmdLower == "samplesdx" || cmdLower == "samplesdy"
+        || cmdLower == "sigmaxx" || cmdLower == "sigmaxy"
+        || cmdLower == "sigmayy") {
+        const std::string kind = cmdLower;
+        const bool twoListOK = kind != "meanx" && kind != "meany";
+        if (a.size() != 1 && !(twoListOK && a.size() == 2)) {
+            lastError = kind + " 需要（列表）参数";
+            made = nullptr; return true;
+        }
+        bool lit1 = false, lit2 = false;
+        GeoList *L1 = listArg(a[0], lit1, true);   // 点列表放行（分支内裁决）
+        GeoList *L2 = (a.size() == 2) ? listArg(a[1], lit2) : nullptr;
+        if (!L1 || (a.size() == 2 && !L2)) { made = nullptr; return true; }
+        if (kind == "meanx" || kind == "meany") {
+            // 上游 AlgoStats2D 点列形态：数值列表给未定义（此处明确拒绝）
+            if (!L1->isPointList()) {
+                lastError = kind + " 需要点列表";
+                made = nullptr; return true;
+            }
+        } else if (a.size() == 2 && (L1->isPointList() || L2->isPointList())) {
+            lastError = kind + " 双列表形态需要数值列表";
+            made = nullptr; return true;
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        n->cmdName = kind; n->cmdArgs = a;
+        n->cmd = kind + "(" + a[0] + (a.size() == 2 ? ", " + a[1] : "") + ")";
+        auto dcalc = [L1, L2, kind]() -> double {
+            std::vector<double> xs, ys;
+            if (L1->isPointList() && !L2) {
+                for (const auto &q : L1->points) {
+                    xs.push_back(q.first);
+                    ys.push_back(q.second);
+                }
+            } else {
+                xs = L1->values;
+                ys = L2 ? L2->values : L1->values;
+                if (xs.size() != ys.size()) return NAN;
+            }
+            const size_t nn = xs.size();
+            if (nn == 0) return NAN;
+            double sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
+            for (size_t i = 0; i < nn; ++i) {
+                sx += xs[i]; sy += ys[i];
+                sxx += xs[i] * xs[i]; syy += ys[i] * ys[i];
+                sxy += xs[i] * ys[i];
+            }
+            const double mx = sx / (double)nn, my = sy / (double)nn;
+            if (kind == "meanx") return mx;
+            if (kind == "meany") return my;
+            if (kind == "sigmaxx") return sxx;
+            if (kind == "sigmayy") return syy;
+            if (kind == "sigmaxy") return sxy;
+            // SD 族：总体 ÷N、样本 ÷(n−1)
+            const std::vector<double> &vv = (kind == "sdx" || kind == "samplesdx") ? xs : ys;
+            const double mm = (kind == "sdx" || kind == "samplesdx") ? mx : my;
+            if (vv.size() < 2) return NAN;
+            double ss = 0;
+            for (double x : vv) ss += (x - mm) * (x - mm);
+            const double denom = (kind == "sdx" || kind == "sdy") ? (double)vv.size()
+                                                                 : (double)(vv.size() - 1);
+            return sqrt(ss / denom);
+        };
+        if (lit1 || (L2 && lit2)) n->value = dcalc();
+        else {
+            n->calc = dcalc;
             if (L2) n->inputs = { L1, L2 }; else n->inputs = { L1 };
         }
         n->update();
