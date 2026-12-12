@@ -1919,12 +1919,13 @@ export struct MathText {
       return false;
     }
     // 1.2.0.7 风暴治理：键命中直接复用判定结果（免重复原生 convert+layout）
-    const key = this.raw + '\u0002' + this.color;
+    const isLatex = this.raw.indexOf('\\') >= 0;
+    const key = this.raw + '\u0002' + this.color + (isLatex ? '\u0002L' : '');
     if (key === this.mtKey) {
       return this.mtOk;
     }
     this.mtKey = key;
-    const latex = ratexConvertLinear(this.raw);
+    const latex = isLatex ? this.raw : ratexConvertLinear(this.raw);
     if (latex === null) {
       console.warn(`[ratex-mt] convert FAIL raw=${JSON.stringify(this.raw)}`);
       this.mtOk = false;
@@ -2015,6 +2016,7 @@ export struct MathText {
         dark: this.dark,
         fontSize: this.fontSize,
         color: this.color,
+        latexMode: this.raw.indexOf('\\') >= 0,
         onResult: (ok: boolean): void => this.onRatexResult(ok)
       })
     } else {

@@ -15802,6 +15802,7 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
             }
             g->text = found ? hit : FormatNum(num);
         };
+        t->isLaTeX = true;   // 上游 AlgoSurdText setLaTeX(true)：根式为 LaTeX 文本，画布按 LaTeX 排版
         t->update();
         made = std::move(t);
         return true;
@@ -15849,20 +15850,26 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
             if (!std::isfinite(v)) { g->text = ""; return; }
             if (prec < 1 || prec > 15) { g->text = ""; return; }
             char buf[64];
-            std::snprintf(buf, sizeof(buf), "%.*e", prec, v);
+            std::snprintf(buf, sizeof(buf), "%.*e", prec, v);   // 形如 1.234567e+06
             std::string s(buf);
-            // 上游口径：尾零裁剪（无位数参）；保留尾零（有位数参）
+            const size_t epos = s.find('e');
+            std::string mant = (epos == std::string::npos) ? s : s.substr(0, epos);
+            std::string expo = (epos == std::string::npos) ? "0" : s.substr(epos + 1);
+            // 上游口径：无位数参裁尾零（1.23 而非 1.230000），有位数参保留尾零
             if (a.size() < 2) {
-                size_t dot = s.find('.');
+                const size_t dot = mant.find('.');
                 if (dot != std::string::npos) {
-                    size_t epos = s.find('e', dot);
-                    size_t end = (epos == std::string::npos) ? s.size() : epos;
-                    while (end > dot + 1 && s[end - 1] == '0') --end;
-                    s = s.substr(0, end) + (epos == std::string::npos ? "" : s.substr(epos));
+                    while (mant.size() > dot + 1 && mant.back() == '0') mant.pop_back();
+                    if (mant.size() == dot + 1) mant.pop_back();
                 }
             }
-            g->text = s;
+            // 指数规整：+06→6，-05→-5，00→0
+            int e = 0;
+            try { e = std::stoi(expo); } catch (...) { e = 0; }
+            // 上游 AlgoScientificText：<mantissa> \times 10^{exp}（LaTeX 文本）
+            g->text = mant + " \\times 10^{" + std::to_string(e) + "}";
         };
+        t->isLaTeX = true;   // 上游 AlgoScientificText setLaTeX(true)
         t->update();
         made = std::move(t);
         return true;

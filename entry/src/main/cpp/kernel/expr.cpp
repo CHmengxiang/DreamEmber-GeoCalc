@@ -277,7 +277,8 @@ bool FnArity(const std::string &n, int &lo, int &hi)
     // 168包 1.6.4：函数族与文本族批（上游 ParserFunctionsFactory 口径）
     // round(x,y) 双参保留 y 位小数；nroot(x,n) 任意次根；atan2d 度制双参
     if (low == "round") { lo = 1; hi = 2; return true; }
-    if (low == "nroot" || low == "atan2d" || low == "arctan2d") { lo = 2; hi = 2; return true; }
+    if (low == "nroot" || low == "atan2d" || low == "arctan2d"
+        || low == "arctan2") { lo = 2; hi = 2; return true; }
     lo = 1;
     hi = 1;
     static const char *kFns[] = { "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh",
@@ -583,7 +584,7 @@ double CallFnN(const std::string &n, const double *v, int argc)
     }
     if (n == "min") return a < b ? a : b;
     if (n == "max") return a > b ? a : b;
-    if (n == "atan2") return atan2(a, b);
+    if (n == "atan2" || n == "arctan2") return atan2(a, b);
     if (n == "gcd" || n == "lcm") {
         long long ia = llround(a), ib = llround(b);
         if (fabs(a - ia) > 1e-9 || fabs(b - ib) > 1e-9) return NAN;

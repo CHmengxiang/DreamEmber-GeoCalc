@@ -332,6 +332,9 @@ export struct RatexView {
   @Prop @Watch('repaint') dark: boolean = false;
   @Prop @Watch('repaint') fontSize: number = 13;
   @Prop @Watch('repaint') color: string = '#333333';
+  // 代数区 LaTeX 文本直排：raw 已是 LaTeX（含反斜杠命令，如 SurdText /
+  // ScientificText 的 isLaTeX 文本）时跳过线性转换，直接 ratexLayoutLatex。
+  @Prop latexMode: boolean = false;
   // 六十六包①：宽窗公式字号补偿（ui.isWide ≥640vp 断点，CanvasView 发
   // 布）——PC/平板观看距离远，同 vp 公式显小；宽窄切换即重绘
   @StorageProp('ui.isWide') @Watch('repaint') private isWide: boolean = false;
@@ -378,7 +381,7 @@ export struct RatexView {
     this.lastEvH = h;
     const fs = this.fontSize * RATEX_FONT_SCALE * mathFontScale(this.isWide);
     const key = this.raw + '\u0002' + this.color + '\u0002' + fs.toFixed(3)
-      + (this.fontsReady ? 'F' : '');
+      + (this.fontsReady ? 'F' : '') + (this.latexMode ? 'L' : '');
     if (same && key === this.layKey && this.lay !== null) {
       this.onResult(true);
       return;
@@ -388,7 +391,7 @@ export struct RatexView {
 
   // 线性串 → LaTeX → 排版 → 几何就绪；任一步失败返回 false（宿主回退）
   private layout(): boolean {
-    const latex = ratexConvertLinear(this.raw);
+    const latex = this.latexMode ? this.raw : ratexConvertLinear(this.raw);
     if (latex === null) {
       console.warn(`[ratex-rv] convert FAIL raw=${JSON.stringify(this.raw)}`);
       return false;
@@ -408,7 +411,7 @@ export struct RatexView {
     const fs = this.fontSize * RATEX_FONT_SCALE * mathFontScale(this.isWide);
     // 1.2.0.7 风暴治理：排版键未变时复用缓存 DisplayList（只重绘不重排）
     const key = this.raw + '\u0002' + this.color + '\u0002' + fs.toFixed(3)
-      + (this.fontsReady ? 'F' : '');
+      + (this.fontsReady ? 'F' : '') + (this.latexMode ? 'L' : '');
     if (key !== this.layKey || this.lay === null) {
       if (!this.layout()) {
         this.onResult(false);
