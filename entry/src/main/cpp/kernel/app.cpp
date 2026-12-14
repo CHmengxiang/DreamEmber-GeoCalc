@@ -7782,6 +7782,121 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         }
         return true;
     }
+    // 1.6.5 Axes[圆锥曲线]（上游 AlgoAxes/AlgoAxesQuadricND，TABLE_CONIC 404）：
+    // 主轴与共轭轴两条 GeoLine——主轴过中心方向 = 特征向量 ev0（椭圆/双曲
+    // 长轴方向），共轭轴方向 ev1（⊥主轴）。上游 setAxisCoords：轴方程法向
+    // 取 (−ev.y, ev.x)（线⊥主轴方向）、过中心。圆两轴等长方向任意，取
+    // ev0=(1,0)/ev1=(0,1)（GeoCircle 上游同属 GeoQuadricND 轴口径）。
+    // 退化（ctype==4）未定义。
+    if (cmdLower == "axes" && a.size() == 1) {
+        GeoConic2 *src = dynamic_cast<GeoConic2 *>(lookup(a[0]));
+        GeoCircle *cir = src ? nullptr : dynamic_cast<GeoCircle *>(lookup(a[0]));
+        if ((!src && !cir) || (src && (!src->ok || src->ctype == 4))) {
+            lastError = "Axes 仅支持已定义非退化圆锥曲线";
+            made = nullptr;
+            return true;
+        }
+        auto mkAxis = [&](int idx) -> std::unique_ptr<GeoLine> {
+            auto l = std::make_unique<GeoLine>();
+            l->cmdName = "Axes";
+            l->cmdArgs = a;
+            l->inputs.push_back(src ? static_cast<GeoElement *>(src)
+                                    : static_cast<GeoElement *>(cir));
+            if (cir) {
+                GeoCircle *C = cir;
+                l->calc = [C, idx](GeoLine *g) {
+                    const double dx = idx == 0 ? 1.0 : 0.0;
+                    const double dy = idx == 0 ? 0.0 : 1.0;
+                    g->a = -dy;
+                    g->b = dx;
+                    g->c = g->a * C->ccx() + g->b * C->ccy();
+                };
+                return l;
+            }
+            if (src->kind == 2) {
+                // 抛物线：主轴 = 对称轴（过顶点向焦点），共轭轴过顶点⊥主轴
+                l->calc = [src, idx](GeoLine *g) {
+                    if (idx == 0) {
+                        g->a = -src->uy;   // 法向⊥主轴（主轴方向 u）
+                        g->b = src->ux;
+                        g->c = g->a * src->cx + g->b * src->cy;
+                    } else {
+                        g->a = src->ux;
+                        g->b = src->uy;
+                        g->c = g->a * src->cx + g->b * src->cy;
+                    }
+                };
+            } else {
+                if (src->kind == 0 && src->a < 1e-12) {
+                    // 圆：两轴方向任意（上游取默认正交系）
+                    l->calc = [src, idx](GeoLine *g) {
+                        const double dx = idx == 0 ? 1.0 : 0.0;
+                        const double dy = idx == 0 ? 0.0 : 1.0;
+                        g->a = -dy;
+                        g->b = dx;
+                        g->c = g->a * src->cx + g->b * src->cy;
+                    };
+                } else {
+                    // 椭圆/双曲线：轴 i 方向 = 特征向量（轴 0=主轴 u、
+                    // 轴 1=共轭轴 v）；上游 setAxisCoords 法向取 (−ev.y, ev.x)
+                    l->calc = [src, idx](GeoLine *g) {
+                        const double ex = idx == 0 ? src->ux : src->vx;
+                        const double ey = idx == 0 ? src->uy : src->vy;
+                        g->a = -ey;
+                        g->b = ex;
+                        g->c = g->a * src->cx + g->b * src->cy;
+                    };
+                }
+            }
+            return l;
+        };
+        auto ax0 = mkAxis(0);
+        ax0->update();
+        made = std::move(ax0);
+        auto ax1 = mkAxis(1);
+        ax1->cmdIndex = 1;
+        ax1->update();
+        extras_.push_back(std::move(ax1));
+        return true;
+    }
+    // 1.6.5 AffineRatio[A, B, C]（上游 AlgoAffineRatio，TABLE_GEOMETRY 171）：
+    // 三点共线才有定义：(t(C)−t(A)):(t(C)−t(B))——取 |AB| 最大分量方向投影
+    //（上游 GeoPoint.affineRatio 避零除口径）；B=C → 1（上游 changed, was
+    // undefined）；不共线 → 未定义。
+    if (cmdLower == "affineratio" && a.size() == 3) {
+        auto pts = needPts(3);
+        if (pts.empty()) {
+            made = nullptr;
+            return true;
+        }
+        GeoPoint *A = pts[0], *B = pts[1], *C = pts[2];
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        n->inputs = { A, B, C };
+        n->cmdName = "AffineRatio";
+        n->cmdArgs = a;
+        n->calc = [A, B, C]() -> double {
+            const double ABx = B->x - A->x, ABy = B->y - A->y, ABz = B->z - A->z;
+            const double ACx = C->x - A->x, ACy = C->y - A->y, ACz = C->z - A->z;
+            const double BCx = C->x - B->x, BCy = C->y - B->y, BCz = C->z - B->z;
+            if (fabs(ABy * ACz - ABz * ACy) > 1e-9 || fabs(ABz * ACx - ABx * ACz) > 1e-9
+                || fabs(ABx * ACy - ABy * ACx) > 1e-9) {
+                return NAN;   // 不共线（上游 collinearND 容差口径）
+            }
+            if (fabs(BCx) < 1e-12 && fabs(BCy) < 1e-12 && fabs(BCz) < 1e-12) {
+                return 1.0;   // B=C → 1（上游 changed, was undefined）
+            }
+            if (fabs(ABx) > fabs(ABy)) {
+                if (fabs(ABx) > fabs(ABz)) return ACx / ABx;
+                return ACz / ABz;
+            }
+            if (fabs(ABy) > fabs(ABz)) return ACy / ABy;
+            return ACz / ABz;
+        };
+        n->update();
+        made = std::move(n);
+        return true;
+    }
     // Eccentricity/LinearEccentricity/SemiMajor(SemiMinor)(AxisLength)/
     // First(Second)Axis(+Length)/Parameter（上游 AlgoEccentricity/
     // AlgoAxis/AlgoAxisLength/AlgoParabolaParameter 口径；圆 e=0、
@@ -9563,6 +9678,638 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         made = std::move(cy);
         return true;
     }
+    // 1.6.5 3D 体元素族（上游 AlgoQuadricEndTop/Bottom、AlgoQuadricEnds、
+    // AlgoOrientedHeight，TABLE_3D 1044/1068/1102）：Top/Bottom = 端面心
+    //（圆柱顶/底心，圆锥顶/底心）；Ends = 两端截面（圆柱两圆、圆锥底圆+顶点）；
+    // Height = 立体高（圆柱 |顶−底| 或高引用，圆锥 |顶点−底心|）。源未定义
+    // → 产物未定义。Side（侧面展开）与 Net（展开图）/ImplicitSurface 留
+    // 1.6.5b（渲染面片工作量另包）。
+    if ((cmdLower == "top" || cmdLower == "bottom" || cmdLower == "ends"
+         || cmdLower == "height") && a.size() == 1) {
+        GeoCylinder *cy = dynamic_cast<GeoCylinder *>(lookup(a[0]));
+        GeoCone *cn = dynamic_cast<GeoCone *>(lookup(a[0]));
+        if (!cy && !cn) {
+            lastError = "Top/Bottom/Ends/Height 仅支持圆柱或圆锥";
+            made = nullptr;
+            return true;
+        }
+        const bool isCyl = cy != nullptr;
+        const std::string cmdN = cmdLower == "top" ? "Top"
+            : cmdLower == "bottom" ? "Bottom"
+            : cmdLower == "ends" ? "Ends" : "Height";
+        if (cmdLower == "height") {
+            auto n = std::make_unique<GeoNumeric>();
+            n->isFree = false;
+            n->inputs = { isCyl ? static_cast<GeoElement *>(cy)
+                                : static_cast<GeoElement *>(cn) };
+            n->cmdName = cmdN;
+            n->cmdArgs = a;
+            if (isCyl) {
+                GeoCylinder *C = cy;
+                n->calc = [C]() -> double {
+                    if ((C->base == nullptr && !C->bImage)
+                    || !(C->radius > 0
+                        || (C->radiusNum && C->radiusNum->value > 0))) return NAN;
+                    if (C->topPt) {
+                        const double dx = C->tcx() - C->bcx();
+                        const double dy = C->tcy() - C->bcy();
+                        const double dz = C->tcz() - C->bcz();
+                        return sqrt(dx * dx + dy * dy + dz * dz);
+                    }
+                    const double h = C->heightNum ? C->heightNum->value
+                                                  : C->height;
+                    return std::isfinite(h) ? h : NAN;
+                };
+            } else {
+                GeoCone *K = cn;
+                n->calc = [K]() -> double {
+                    if ((K->apexPt == nullptr && !K->aImage)
+                    || !(K->radius > 0
+                        || (K->radiusNum && K->radiusNum->value > 0))) return NAN;
+                    const double dx = K->avx() - K->bcx();
+                    const double dy = K->avy() - K->bcy();
+                    const double dz = K->avz() - K->bcz();
+                    const double d = sqrt(dx * dx + dy * dy + dz * dz);
+                    return d > 0 ? d : NAN;
+                };
+            }
+            n->update();
+            made = std::move(n);
+            return true;
+        }
+        if (cmdLower == "ends") {
+            auto mkCircle = [&](int idx) -> std::unique_ptr<GeoCircle3> {
+                auto c3 = std::make_unique<GeoCircle3>();
+                c3->cmdName = cmdN;
+                c3->cmdArgs = a;
+                c3->cmdIndex = idx;
+                c3->inputs = { isCyl ? static_cast<GeoElement *>(cy)
+                                     : static_cast<GeoElement *>(cn) };
+                if (isCyl) {
+                    GeoCylinder *C = cy;
+                    c3->calc = [C, idx](GeoCircle3 *G) {
+                        if ((C->base == nullptr && !C->bImage)
+                        || !(C->radius > 0
+                            || (C->radiusNum && C->radiusNum->value > 0))) {
+                            G->cx = G->cy = G->cz = G->r = NAN;
+                            return;
+                        }
+                        if (idx == 0) {
+                            G->cx = C->bcx();
+                            G->cy = C->bcy();
+                            G->cz = C->bcz();
+                        } else {
+                            G->cx = C->tcx();
+                            G->cy = C->tcy();
+                            G->cz = C->tcz();
+                        }
+                        double R = C->radius;
+                        if (C->radiusNum) R = C->radiusNum->value;
+                        G->r = R;
+                        G->nx = 0;
+                        G->ny = 0;
+                        G->nz = 1;
+                    };
+                } else {
+                    GeoCone *K = cn;
+                    c3->calc = [K, idx](GeoCircle3 *G) {
+                        if ((K->apexPt == nullptr && !K->aImage)
+                        || !(K->radius > 0
+                            || (K->radiusNum && K->radiusNum->value > 0))) {
+                            G->cx = G->cy = G->cz = G->r = NAN;
+                            return;
+                        }
+                        if (idx == 0) {
+                            G->cx = K->bcx();
+                            G->cy = K->bcy();
+                            G->cz = K->bcz();
+                            double R = K->radius;
+                            if (K->radiusNum) R = K->radiusNum->value;
+                            G->r = R;
+                            G->nx = 0;
+                            G->ny = 0;
+                            G->nz = 1;
+                        } else {
+                            // 圆锥顶截面 = 顶点单点（上游 setSinglePointAtCoords）
+                            G->cx = K->avx();
+                            G->cy = K->avy();
+                            G->cz = K->avz();
+                            G->r = 0;
+                        }
+                    };
+                }
+                return c3;
+            };
+            auto e0 = mkCircle(0);
+            e0->update();
+            made = std::move(e0);
+            auto e1 = mkCircle(1);
+            e1->update();
+            extras_.push_back(std::move(e1));
+            return true;
+        }
+        // Top / Bottom：端面心 GeoPoint
+        auto mkEndPt = [&](int idx) -> std::unique_ptr<GeoPoint> {
+            auto p = std::make_unique<GeoPoint>();
+            p->isFree = false;
+            p->pointSize = 4;
+            p->color = { 0x64, 0x64, 0x64 };
+            p->is3D = true;
+            p->cmdName = cmdN;
+            p->cmdArgs = a;
+            p->cmdIndex = idx;
+            p->inputs = { isCyl ? static_cast<GeoElement *>(cy)
+                                 : static_cast<GeoElement *>(cn) };
+            if (isCyl) {
+                GeoCylinder *C = cy;
+                p->calc = [C, idx](GeoPoint *P) {
+                    if ((C->base == nullptr && !C->bImage)
+                        || !(C->radius > 0
+                            || (C->radiusNum && C->radiusNum->value > 0))) {
+                        P->x = P->y = P->z = NAN;
+                        return;
+                    }
+                    if (idx == 0) {
+                        P->x = C->bcx();
+                        P->y = C->bcy();
+                        P->z = C->bcz();
+                    } else {
+                        P->x = C->tcx();
+                        P->y = C->tcy();
+                        P->z = C->tcz();
+                    }
+                };
+            } else {
+                GeoCone *K = cn;
+                p->calc = [K, idx](GeoPoint *P) {
+                    if ((K->apexPt == nullptr && !K->aImage)
+                        || !(K->radius > 0
+                            || (K->radiusNum && K->radiusNum->value > 0))) {
+                        P->x = P->y = P->z = NAN;
+                        return;
+                    }
+                    if (idx == 0) {
+                        P->x = K->bcx();
+                        P->y = K->bcy();
+                        P->z = K->bcz();
+                    } else {
+                        P->x = K->avx();
+                        P->y = K->avy();
+                        P->z = K->avz();
+                    }
+                };
+            }
+            return p;
+        };
+        if (cmdLower == "top") {
+            auto e0 = mkEndPt(1);   // Top 命名顶心（圆柱顶心/圆锥顶点）
+            e0->update();
+            made = std::move(e0);
+            auto e1 = mkEndPt(0);
+            e1->cmdIndex = 1;
+            e1->update();
+            extras_.push_back(std::move(e1));
+        } else {
+            auto e0 = mkEndPt(0);   // Bottom 命名底心
+            e0->update();
+            made = std::move(e0);
+        }
+        return true;
+    }
+    // 1.6.5b Side[圆柱/圆锥]（GGB QuadricSide 口径）：取 GeoCylinder/GeoCone
+    // 侧表面（去顶底帽），产物 GeoSolid openSurface=true（渲染走面片填充
+    // 无体积义）。圆柱 n 侧面四边形 / 圆锥 n 侧面三角形
+    if (cmdLower == "side" && a.size() == 1) {
+        GeoCylinder *cy = dynamic_cast<GeoCylinder *>(lookup(a[0]));
+        GeoCone *cn = dynamic_cast<GeoCone *>(lookup(a[0]));
+        if (!cy && !cn) { lastError = "Side 第一参数须为圆柱或圆锥"; made = nullptr; return true; }
+        auto sd = std::make_unique<GeoSolid>();
+        sd->openSurface = true;
+        sd->cmdName = "Side";
+        sd->cmdArgs = a;
+        sd->fillAlpha = 0.25;
+        if (cy) {
+            sd->inputs.push_back(cy);
+            GeoCylinder *C = cy;
+            sd->calc = [C](GeoSolid *S) {
+                S->vx.clear(); S->vy.clear(); S->vz.clear(); S->faces.clear();
+                double r = C->radiusNum ? C->radiusNum->value : C->radius;
+                if (!(r > 0) || !std::isfinite(r)) return;
+                const double ax = C->bcx(), ay = C->bcy(), az = C->bcz();
+                const double bx = C->tcx(), by = C->tcy(), bz = C->tcz();
+                double ux = bx-ax, uy = by-ay, uz = bz-az;
+                const double L = sqrt(ux*ux+uy*uy+uz*uz);
+                if (!(L > 1e-12)) return;
+                ux/=L; uy/=L; uz/=L;
+                double e1x=uy, e1y=-ux, e1z=0;
+                const double e1l = sqrt(e1x*e1x+e1y*e1y+e1z*e1z);
+                if (e1l < 1e-9) { e1x=1; e1y=0; e1z=0; }
+                else { e1x/=e1l; e1y/=e1l; e1z/=e1l; }
+                const double e2x=uy*e1z-uz*e1y, e2y=uz*e1x-ux*e1z, e2z=ux*e1y-uy*e1x;
+                const int N = 16;
+                for (int i = 0; i < N; ++i) {
+                    const double t0 = 2*M_PI*i/N, t1 = 2*M_PI*(i+1)/N;
+                    const double c0=cos(t0), s0=sin(t0), c1=cos(t1), s1=sin(t1);
+                    S->vx.push_back(ax+r*c0*e1x+r*s0*e2x);
+                    S->vy.push_back(ay+r*c0*e1y+r*s0*e2y);
+                    S->vz.push_back(az+r*c0*e1z+r*s0*e2z);
+                    S->vx.push_back(bx+r*c0*e1x+r*s0*e2x);
+                    S->vy.push_back(by+r*c0*e1y+r*s0*e2y);
+                    S->vz.push_back(bz+r*c0*e1z+r*s0*e2z);
+                    S->vx.push_back(bx+r*c1*e1x+r*s1*e2x);
+                    S->vy.push_back(by+r*c1*e1y+r*s1*e2y);
+                    S->vz.push_back(bz+r*c1*e1z+r*s1*e2z);
+                    S->vx.push_back(ax+r*c1*e1x+r*s1*e2x);
+                    S->vy.push_back(ay+r*c1*e1y+r*s1*e2y);
+                    S->vz.push_back(az+r*c1*e1z+r*s1*e2z);
+                    S->faces.push_back({(int)(4*i), (int)(4*i+1), (int)(4*i+2), (int)(4*i+3)});
+                }
+            };
+        } else {
+            sd->inputs.push_back(cn);
+            GeoCone *K = cn;
+            sd->calc = [K](GeoSolid *S) {
+                S->vx.clear(); S->vy.clear(); S->vz.clear(); S->faces.clear();
+                double r = K->radiusNum ? K->radiusNum->value : K->radius;
+                if (!(r > 1e-12) || !std::isfinite(r)) return;
+                const double ax = K->avx(), ay = K->avy(), az = K->avz();
+                const double bx = K->bcx(), by = K->bcy(), bz = K->bcz();
+                double ux=bx-ax, uy=by-ay, uz=bz-az;
+                const double L = sqrt(ux*ux+uy*uy+uz*uz);
+                if (!(L > 1e-12)) return;
+                ux/=L; uy/=L; uz/=L;
+                double e1x=uy, e1y=-ux, e1z=0;
+                const double e1l = sqrt(e1x*e1x+e1y*e1y+e1z*e1z);
+                if (e1l < 1e-9) { e1x=1; e1y=0; e1z=0; }
+                else { e1x/=e1l; e1y/=e1l; e1z/=e1l; }
+                const double e2x=uy*e1z-uz*e1y, e2y=uz*e1x-ux*e1z, e2z=ux*e1y-uy*e1x;
+                const int N = 16;
+                for (int i = 0; i < N; ++i) {
+                    const double t0 = 2*M_PI*i/N, t1 = 2*M_PI*(i+1)/N;
+                    const double c0=cos(t0), s0=sin(t0), c1=cos(t1), s1=sin(t1);
+                    S->vx.push_back(ax);
+                    S->vy.push_back(ay);
+                    S->vz.push_back(az);
+                    S->vx.push_back(bx+r*c0*e1x+r*s0*e2x);
+                    S->vy.push_back(by+r*c0*e1y+r*s0*e2y);
+                    S->vz.push_back(bz+r*c0*e1z+r*s0*e2z);
+                    S->vx.push_back(bx+r*c1*e1x+r*s1*e2x);
+                    S->vy.push_back(by+r*c1*e1y+r*s1*e2y);
+                    S->vz.push_back(bz+r*c1*e1z+r*s1*e2z);
+                    S->faces.push_back({(int)(3*i), (int)(3*i+1), (int)(3*i+2)});
+                }
+            };
+        }
+        sd->update();
+        made = std::move(sd);
+        return true;
+    }
+    // 1.6.5b Net[多面体]（GGB AlgoPolyhedronNet 口径）：Net[多面体, f] f∈[0,1]
+    // 展开比例（0=折叠 1=完全展开）。产物 GeoSolid（2D 坐标 is3D=false）：
+    // 底面 + 侧面（绕底边旋转 90°·f 展开）+ 顶面（棱柱）。棱锥仅底面+侧面
+    if (cmdLower == "net" && (a.size() == 1 || a.size() == 2)) {
+        GeoSolid *sd0 = dynamic_cast<GeoSolid *>(lookup(a[0]));
+        if (!sd0 || !sd0->defined() || sd0->openSurface) {
+            lastError = "Net 第一参数须为多面体（Prism/Pyramid/正多面体）";
+            made = nullptr;
+            return true;
+        }
+        double fVal = 1.0;
+        if (a.size() == 2) {
+            Expr fe;
+            std::string err;
+            if (!fe.parse(a[1], err) || fe.containsX()) {
+                lastError = "Net 第二参数须为数值 0..1: " + a[1];
+                made = nullptr;
+                return true;
+            }
+            fVal = fe.eval(0.0);
+        }
+        if (!(fVal >= 0.0 && fVal <= 1.0)) {
+            lastError = "Net 展开比例须 ∈ [0,1]";
+            made = nullptr;
+            return true;
+        }
+        auto net = std::make_unique<GeoSolid>();
+        net->cmdName = "Net";
+        net->cmdArgs = a;
+        net->fillAlpha = 0.15;
+        net->openSurface = false;
+        GeoSolid *SRC = sd0;
+        const double F = fVal;
+        net->calc = [SRC, F](GeoSolid *S) {
+            S->vx.clear(); S->vy.clear(); S->vz.clear(); S->faces.clear();
+            if (!SRC->defined()) return;
+            const auto &srcFaces = SRC->faces;
+            if (srcFaces.empty()) return;
+            const auto &botFace = srcFaces[0];
+            const int nb = (int)botFace.size();
+            if (nb < 3) return;
+            // 底面局部 2D 基：u = 底边 0→1，v = Newell 法向 × u
+            const int b0 = botFace[0], b1 = botFace[1];
+            const double p0x = SRC->vx[b0], p0y = SRC->vy[b0], p0z = SRC->vz[b0];
+            double ux = SRC->vx[b1] - p0x, uy = SRC->vy[b1] - p0y, uz = SRC->vz[b1] - p0z;
+            const double ul = sqrt(ux * ux + uy * uy + uz * uz);
+            if (!(ul > 1e-12)) return;
+            ux /= ul; uy /= ul; uz /= ul;
+            double nx = 0, ny = 0, nz = 0;
+            for (int i = 0; i < nb; ++i) {
+                const int a2 = botFace[i], b2 = botFace[(i + 1) % nb];
+                nx += SRC->vy[a2] * SRC->vz[b2] - SRC->vz[a2] * SRC->vy[b2];
+                ny += SRC->vz[a2] * SRC->vx[b2] - SRC->vx[a2] * SRC->vz[b2];
+                nz += SRC->vx[a2] * SRC->vy[b2] - SRC->vy[a2] * SRC->vx[b2];
+            }
+            const double nl = sqrt(nx * nx + ny * ny + nz * nz);
+            if (!(nl > 1e-12)) return;
+            nx /= nl; ny /= nl; nz /= nl;
+            double vx2 = ny * uz - nz * uy, vy2 = nz * ux - nx * uz, vz2 = nx * uy - ny * ux;
+            const double vl = sqrt(vx2 * vx2 + vy2 * vy2 + vz2 * vz2);
+            if (!(vl > 1e-12)) return;
+            vx2 /= vl; vy2 /= vl; vz2 /= vl;
+            // 底面 → 2D
+            for (int i = 0; i < nb; ++i) {
+                const int idx = botFace[i];
+                S->vx.push_back((SRC->vx[idx] - p0x) * ux + (SRC->vy[idx] - p0y) * uy
+                                + (SRC->vz[idx] - p0z) * uz);
+                S->vy.push_back((SRC->vx[idx] - p0x) * vx2 + (SRC->vy[idx] - p0y) * vy2
+                                + (SRC->vz[idx] - p0z) * vz2);
+                S->vz.push_back(0);
+            }
+            std::vector<int> botIdx;
+            for (int i = 0; i < nb; ++i) botIdx.push_back(i);
+            S->faces.push_back(botIdx);
+            // 底面索引 → 2D 索引映射
+            std::vector<int> botMap(SRC->vx.size(), -1);
+            for (int i = 0; i < nb; ++i) botMap[botFace[i]] = i;
+            // 侧面：按顶点索引找与底面共有的边，其余顶点绕该边展平
+            const double ca = cos(M_PI / 2.0 * F), sa = sin(M_PI / 2.0 * F);
+            for (size_t fi = 1; fi < srcFaces.size(); ++fi) {
+                const auto &face = srcFaces[fi];
+                const int nf = (int)face.size();
+                if (nf < 3) continue;
+                // 找面上底边（两相邻顶点均在底面）
+                int e0 = -1, e1 = -1;
+                for (int k = 0; k < nf; ++k) {
+                    if (botMap[face[k]] >= 0 && botMap[face[(k + 1) % nf]] >= 0) {
+                        e0 = k;
+                        e1 = (k + 1) % nf;
+                        break;
+                    }
+                }
+                if (e0 < 0) continue;
+                // 底边方向（世界坐标）
+                const int w0 = face[e0], w1 = face[e1];
+                double ex = SRC->vx[w1] - SRC->vx[w0], ey = SRC->vy[w1] - SRC->vy[w0],
+                       ez = SRC->vz[w1] - SRC->vz[w0];
+                const double el = sqrt(ex * ex + ey * ey + ez * ez);
+                if (!(el > 1e-12)) continue;
+                ex /= el; ey /= el; ez /= el;
+                // 侧面其余顶点：绕底边展平（沿 e 保持，v 分量与法向分量按
+                // 90°·F 旋转混合：F=1 展平、F=0 竖直）
+                std::vector<int> faceIdx;
+                faceIdx.push_back(botMap[w0]);   // 底边起点（已有 2D 索引）
+                faceIdx.push_back(botMap[w1]);   // 底边终点
+                for (int k = 0; k < nf; ++k) {
+                    const int vk = face[k];
+                    if (botMap[vk] >= 0) continue;   // 底边顶点已入
+                    const double rx = SRC->vx[vk] - SRC->vx[w0];
+                    const double ry = SRC->vy[vk] - SRC->vy[w0];
+                    const double rz = SRC->vz[vk] - SRC->vz[w0];
+                    const double along = rx * ex + ry * ey + rz * ez;
+                    const double e2c = rx * vx2 + ry * vy2 + rz * vz2;
+                    const double nc = rx * nx + ry * ny + rz * nz;
+                    const double ne2 = e2c * ca - nc * sa;
+                    S->vx.push_back(botMap[w0] >= 0 ? 0 : 0);   // 占位（下面覆盖）
+                    // 2D：沿 e（底边方向在底面 2D 的投影近似沿 u）+ v'
+                    const double u2 = along;
+                    const double v2 = -ne2;
+                    S->vx.back() = u2;
+                    S->vy.back() = v2;
+                    S->vz.back() = 0;
+                    faceIdx.push_back((int)S->vx.size() - 1);
+                }
+                if (faceIdx.size() >= 3) S->faces.push_back(faceIdx);
+            }
+        };
+        net->update();
+        made = std::move(net);
+        return true;
+    }
+    // 1.6.5b IntersectConic[圆锥曲线3, 圆锥曲线3]（GGB AlgoIntersectConics3D
+    // 口径）：两 GeoConic3 交点（≤4 点）。圆/椭圆走参数方程交替最小化
+    //（对任意平面位置通用）；退化直线族（kind 2/5）走线段求交
+    if (cmdLower == "intersectconic" && a.size() == 2) {
+        GeoConic3 *c1 = dynamic_cast<GeoConic3 *>(lookup(a[0]));
+        GeoConic3 *c2 = dynamic_cast<GeoConic3 *>(lookup(a[1]));
+        if (!c1 || !c2 || !c1->defined() || !c2->defined() || c1 == c2) {
+            lastError = "IntersectConic 须为两个已定义的三维圆锥曲线";
+            made = nullptr;
+            return true;
+        }
+        std::vector<std::unique_ptr<GeoPoint>> pts;
+        auto mkPt = [&](double x, double y, double z) {
+            auto p = std::make_unique<GeoPoint>();
+            p->is3D = true;
+            p->x = x; p->y = y; p->z = z;
+            p->cmdName = "IntersectConic";
+            pts.push_back(std::move(p));
+        };
+        if (c1->kind <= 1 && c2->kind <= 1) {
+            // 参数方程：P(θ) = C + cos θ·U + sin θ·V（圆/椭圆，U/V 已含半径）
+            // 交替最小化 |P1(θ) − P2(φ)|²：从多起点坐标下降，收敛即交点
+            const double C1x = c1->cx, C1y = c1->cy, C1z = c1->cz;
+            const double U1x = c1->ux, U1y = c1->uy, U1z = c1->uz;
+            const double V1x = c1->vx, V1y = c1->vy, V1z = c1->vz;
+            const double C2x = c2->cx, C2y = c2->cy, C2z = c2->cz;
+            const double U2x = c2->ux, U2y = c2->uy, U2z = c2->uz;
+            const double V2x = c2->vx, V2y = c2->vy, V2z = c2->vz;
+            auto P1 = [&](double th, double &x, double &y, double &z) {
+                x = C1x + std::cos(th)*U1x + std::sin(th)*V1x;
+                y = C1y + std::cos(th)*U1y + std::sin(th)*V1y;
+                z = C1z + std::cos(th)*U1z + std::sin(th)*V1z;
+            };
+            auto P2 = [&](double ph, double &x, double &y, double &z) {
+                x = C2x + std::cos(ph)*U2x + std::sin(ph)*V2x;
+                y = C2y + std::cos(ph)*U2y + std::sin(ph)*V2y;
+                z = C2z + std::cos(ph)*U2z + std::sin(ph)*V2z;
+            };
+            // 对固定 θ，最小化 |P1(θ)−P2(φ)|²：d/dφ = 2(P2−P1)·P2'(φ) = 0
+            // P2' = −sin φ·U2 + cos φ·V2；数值二分/黄金分割一维搜索
+            auto bestPhi = [&](double th) -> double {
+                double bx = 0, by = 0, bz = 0;
+                P1(th, bx, by, bz);
+                double lo = -M_PI, hi = M_PI;
+                // 黄金分割 40 次
+                const double gr = (sqrt(5.0) - 1.0) / 2.0;
+                double c = hi - gr * (hi - lo);
+                double d = lo + gr * (hi - lo);
+                double xc, yc, zc, xd, yd, zd;
+                P2(c, xc, yc, zc);
+                P2(d, xd, yd, zd);
+                double fc = (xc-bx)*(xc-bx) + (yc-by)*(yc-by) + (zc-bz)*(zc-bz);
+                double fd = (xd-bx)*(xd-bx) + (yd-by)*(yd-by) + (zd-bz)*(zd-bz);
+                for (int it = 0; it < 40; ++it) {
+                    if (fc < fd) { hi = d; d = c; fd = fc;
+                        c = hi - gr * (hi - lo);
+                        P2(c, xc, yc, zc);
+                        fc = (xc-bx)*(xc-bx) + (yc-by)*(yc-by) + (zc-bz)*(zc-bz);
+                    } else { lo = c; c = d; fc = fd;
+                        d = lo + gr * (hi - lo);
+                        P2(d, xd, yd, zd);
+                        fd = (xd-bx)*(xd-bx) + (yd-by)*(yd-by) + (zd-bz)*(zd-bz);
+                    }
+                }
+                return 0.5 * (lo + hi);
+            };
+            // 多起点交替下降（24 起点 × 8 轮交替）
+            const int NSTART = 24, NALT = 8;
+            std::vector<std::pair<double, double>> sols;
+            for (int s = 0; s < NSTART; ++s) {
+                double th = M_PI * 2.0 * s / NSTART;
+                double ph = 0;
+                for (int it = 0; it < NALT; ++it) {
+                    ph = bestPhi(th);
+                    // 对固定 φ，反向最小化 |P1(θ)−P2(φ)|²
+                    double px, py, pz;
+                    P2(ph, px, py, pz);
+                    double lo = -M_PI, hi = M_PI;
+                    const double gr = (sqrt(5.0) - 1.0) / 2.0;
+                    double c = hi - gr * (hi - lo);
+                    double d = lo + gr * (hi - lo);
+                    double xc, yc, zc, xd, yd, zd;
+                    P1(c, xc, yc, zc);
+                    P1(d, xd, yd, zd);
+                    double fc = (xc-px)*(xc-px) + (yc-py)*(yc-py) + (zc-pz)*(zc-pz);
+                    double fd = (xd-px)*(xd-px) + (yd-py)*(yd-py) + (zd-pz)*(zd-pz);
+                    for (int k = 0; k < 40; ++k) {
+                        if (fc < fd) { hi = d; d = c; fd = fc;
+                            c = hi - gr * (hi - lo);
+                            P1(c, xc, yc, zc);
+                            fc = (xc-px)*(xc-px) + (yc-py)*(yc-py) + (zc-pz)*(zc-pz);
+                        } else { lo = c; c = d; fc = fd;
+                            d = lo + gr * (hi - lo);
+                            P1(d, xd, yd, zd);
+                            fd = (xd-px)*(xd-px) + (yd-py)*(yd-py) + (zd-pz)*(zd-pz);
+                        }
+                    }
+                    th = 0.5 * (lo + hi);
+                }
+                double fx, fy, fz, gx, gy, gz;
+                P1(th, fx, fy, fz);
+                P2(ph, gx, gy, gz);
+                const double dist2 = (fx-gx)*(fx-gx) + (fy-gy)*(fy-gy) + (fz-gz)*(fz-gz);
+                if (dist2 < 1e-8) {
+                    // 去重（与已收解的距离 > 0.01）
+                    bool dup = false;
+                    for (const auto &q : sols) {
+                        if (fabs(q.first - th) < 0.05) { dup = true; break; }
+                    }
+                    if (!dup) sols.push_back({ th, ph });
+                }
+            }
+            for (const auto &q : sols) {
+                double x, y, z;
+                P1(q.first, x, y, z);
+                mkPt(x, y, z);
+            }
+        } else {
+            // 退化直线族（kind 2/5）：两直线族求交（线段式参数求交）
+            // kind 2：平行直线（p1+p2 过点 + 公共方向 w）；kind 5：过公共点两线
+            // 简化：采样两曲线参数网格找近似交（粗采样 + 精炼）
+            const int NS = 180;
+            std::vector<double> dmin(NS, 1e30);
+            for (int i = 0; i < NS; ++i) {
+                const double th = M_PI * 2.0 * i / NS;
+                double x1, y1, z1;
+                if (c1->kind == 2) {
+                    const double wl = sqrt(c1->wx*c1->wx + c1->wy*c1->wy + c1->wz*c1->wz);
+                    if (!(wl > 1e-12)) continue;
+                    x1 = c1->p1x + std::cos(th)*wl;
+                    y1 = c1->p1y + std::sin(th)*wl;
+                    z1 = c1->p1z;
+                } else if (c1->kind == 5) {
+                    const double ul = sqrt(c1->ux*c1->ux + c1->uy*c1->uy + c1->uz*c1->uz);
+                    const double vl = sqrt(c1->vx*c1->vx + c1->vy*c1->vy + c1->vz*c1->vz);
+                    if (!(ul > 1e-12) || !(vl > 1e-12)) continue;
+                    x1 = c1->p1x + std::cos(th)*ul + std::sin(th)*vl;
+                    y1 = c1->p1y + std::cos(th)*c1->uy*0 + std::sin(th)*c1->vy;
+                    z1 = c1->p1z + std::cos(th)*c1->uz + std::sin(th)*c1->vz;
+                } else continue;
+                double best = 1e30;
+                for (int j = 0; j < NS; ++j) {
+                    const double ph = M_PI * 2.0 * j / NS;
+                    double x2, y2, z2;
+                    if (c2->kind == 2) {
+                        const double wl2 = sqrt(c2->wx*c2->wx + c2->wy*c2->wy + c2->wz*c2->wz);
+                        if (!(wl2 > 1e-12)) continue;
+                        x2 = c2->p1x + std::cos(ph)*wl2;
+                        y2 = c2->p1y + std::sin(ph)*wl2;
+                        z2 = c2->p1z;
+                    } else if (c2->kind == 5) {
+                        const double ul2 = sqrt(c2->ux*c2->ux + c2->uy*c2->uy + c2->uz*c2->uz);
+                        const double vl2 = sqrt(c2->vx*c2->vx + c2->vy*c2->vy + c2->vz*c2->vz);
+                        if (!(ul2 > 1e-12) || !(vl2 > 1e-12)) continue;
+                        x2 = c2->p1x + std::cos(ph)*ul2 + std::sin(ph)*vl2;
+                        y2 = c2->p1y + std::cos(ph)*c2->uy*0 + std::sin(ph)*c2->vy;
+                        z2 = c2->p1z + std::cos(ph)*c2->uz + std::sin(ph)*c2->vz;
+                    } else continue;
+                    const double d = (x1-x2)*(x1-x2) + (y1-y2)*(y1-y2) + (z1-z2)*(z1-z2);
+                    if (d < best) best = d;
+                }
+                dmin[i] = best;
+            }
+            for (int i = 0; i < NS; ++i) {
+                if (dmin[i] < 1e-6) {
+                    const double th = M_PI * 2.0 * i / NS;
+                    double x, y, z;
+                    if (c1->kind == 2) {
+                        const double wl = sqrt(c1->wx*c1->wx + c1->wy*c1->wy + c1->wz*c1->wz);
+                        x = c1->p1x + std::cos(th)*wl;
+                        y = c1->p1y + std::sin(th)*wl;
+                        z = c1->p1z;
+                    } else {
+                        const double ul = sqrt(c1->ux*c1->ux + c1->uy*c1->uy + c1->uz*c1->uz);
+                        const double vl = sqrt(c1->vx*c1->vx + c1->vy*c1->vy + c1->vz*c1->vz);
+                        x = c1->p1x + std::cos(th)*ul + std::sin(th)*vl;
+                        y = c1->p1y + std::sin(th)*c1->vy;
+                        z = c1->p1z + std::cos(th)*c1->uz + std::sin(th)*c1->vz;
+                    }
+                    mkPt(x, y, z);
+                    if (i > 0 && dmin[i-1] < 1e-6) break;
+                }
+            }
+        }
+        if (pts.empty()) { made = nullptr; return true; }
+        made = std::move(pts[0]);
+        for (size_t i = 1; i < pts.size(); ++i) {
+            extras_.push_back(std::move(pts[i]));
+        }
+        return true;
+    }
+    // 1.6.5b ImplicitSurface(f(x,y,z))（GGB CmdImplicitSurface 口径）：
+    // body=f(x,y,z)，marching cubes 网格采样（EnsureSurfaceMesh 分支），
+    // 渲染走 GeoSurface 既有管线（fillAlpha 默认 0.45）
+    if (cmdLower == "implicitsurface" && a.size() == 1) {
+        auto sf = std::make_unique<GeoSurface>();
+        sf->implicit = true;
+        sf->cmdName = "ImplicitSurface";
+        sf->cmdArgs = a;
+        sf->fillAlpha = 0.45;
+        // z 走 refs 模式（z=Ref 节点，marching 时 resolver 回填），x/y 走
+        // 原生 Var/YVar 节点；其余未知标识符亦收 Ref（解析失败=NaN 网格留空）
+        Expr body;
+        std::string err;
+        if (!body.parse(a[0], err, "", true) || body.empty()) {
+            lastError = "ImplicitSurface 表达式须为 f(x,y,z): " + a[0];
+            made = nullptr;
+            return true;
+        }
+        sf->src = a[0];
+        sf->body = body;
+        sf->update();
+        made = std::move(sf);
+        return true;
+    }
     // 1.1.0.5 Cone(顶点, 底心, 底半径)：GGB 同款（代数上无限双锥，渲染
     // 裁剪到顶点→底面）；字面量点元组与引用皆可
     if (cmdLower == "cone" && a.size() == 3) {
@@ -11254,6 +12001,72 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         GeoPlane *plm = static_cast<GeoPlane *>(made.get());
         plm->cmdName = "Plane";
         plm->cmdArgs = a;
+        return true;
+    }
+    // 1.6.5 PlaneBisector（上游 AlgoOrthoPlaneBisectorPointPoint/…Segment，
+    // TABLE_3D 1076）：两点中垂面（法向 = P2−P1、过中点）或线段中垂面
+    //（法向 = 线段方向、过中点）。两点重合 → 法向零 → 未定义。
+    if (cmdLower == "planebisector" && (a.size() == 1 || a.size() == 2)) {
+        GeoPlane *pl = std::make_unique<GeoPlane>().release();
+        GeoPoint *pp[2] = { nullptr, nullptr };
+        GeoSegment *seg = nullptr;
+        if (a.size() == 1) {
+            seg = dynamic_cast<GeoSegment *>(lookup(a[0]));
+            if (!seg) {
+                lastError = "PlaneBisector 单参须为线段";
+                delete pl;
+                made = nullptr;
+                return true;
+            }
+        } else {
+            pp[0] = lookupPoint(a[0]);
+            pp[1] = lookupPoint(a[1]);
+            if (!pp[0] || !pp[1]) {
+                lastError = "PlaneBisector 需要两个三维点";
+                delete pl;
+                made = nullptr;
+                return true;
+            }
+        }
+        pl->cmdName = "PlaneBisector";
+        pl->cmdArgs = a;
+        if (seg) {
+            pl->inputs = { seg };
+            GeoSegment *S = seg;
+            pl->calc = [S](GeoPlane *P) {
+                const double nx = S->ex2() - S->ex1();
+                const double ny = S->ey2() - S->ey1();
+                const double nz = S->ez2() - S->ez1();
+                P->a = nx;
+                P->b = ny;
+                P->c = nz;
+                double mx = (S->ex1() + S->ex2()) * 0.5;
+                double my = (S->ey1() + S->ey2()) * 0.5;
+                double mz = (S->ez1() + S->ez2()) * 0.5;
+                P->d = nx * mx + ny * my + nz * mz;
+            };
+        } else {
+            pl->inputs = { pp[0], pp[1] };
+            GeoPoint *P1 = pp[0], *P2 = pp[1];
+            pl->calc = [P1, P2](GeoPlane *P) {
+                const double nx = P2->x - P1->x;
+                const double ny = P2->y - P1->y;
+                const double nz = P2->z - P1->z;
+                P->a = nx;
+                P->b = ny;
+                P->c = nz;
+                P->d = nx * (P1->x + P2->x) * 0.5
+                    + ny * (P1->y + P2->y) * 0.5 + nz * (P1->z + P2->z) * 0.5;
+            };
+        }
+        pl->update();
+        if (fabs(pl->a) < 1e-15 && fabs(pl->b) < 1e-15 && fabs(pl->c) < 1e-15) {
+            lastError = "PlaneBisector 两点重合无法确定中垂面";
+            delete pl;
+            made = nullptr;
+            return true;
+        }
+        made.reset(pl);
         return true;
     }
     // 1.0.8.4 平面族一：PerpendicularPlane(点, 直线) 过点作直线垂直平面
@@ -29216,15 +30029,27 @@ void Kernel::appendInequalityPlot(const GeoFunction &f, std::vector<DrawCmd> &ou
 // 网格：上游 euclidianView1 网格样式 —— 从主刻度延伸的方格网。
 // 主网格线 0.9px（视图默认灰 #999999），若存在更细的副网格（主格距 ≥ 6 个副格）
 // 再画一层 0.4px 浅灰 #CCCCCC。跟随 uiScale。
+//
+// 1.6.5 卡顿优化②（像素对齐）：线坐标 snap 到像素中心（floor+0.5），消除
+// 亚像素位置的抗锯齿——弱 GPU 光栅路径上整屏细线逐条全宽 AA 是按像素计的
+// 成本，且线条发虚。相位取整的 ≤1px 抖动视觉不可辨（GGB 桌面同款）。
+static inline float GridSnapPx(double v)
+{
+    return (float)(std::floor(v) + 0.5);
+}
+
 void Kernel::appendGrid(std::vector<DrawCmd> &out) const
 {
     double unit = 1.0;
     while (unit * view.xscale < 40 * view.uiScale) unit *= 10;
     while (unit * view.xscale > 110 * view.uiScale) unit /= 10;
 
-    // 副网格：unit/5（上游 默认 5 分副格），仅在屏上副格距 ≥ 6px 时画
+    // 副网格：unit/5（上游 默认 5 分副格），仅在屏上副格距 ≥ 6px 时画。
+    // 1.6.5 卡顿优化①（手势 LOD）：平移/捏合手势进行中跳过副网格（占网格
+    // 线段 ~80%、且恰是 0.4px 亚像素细线最贵），主线保留作参照；抬指后宿主
+    // 补一次全量渲染恢复。
     double sub = unit / 5.0;
-    if (sub * view.xscale >= 6 * view.uiScale) {
+    if (!gridLOD && sub * view.xscale >= 6 * view.uiScale) {
         DrawCmd gx;
         gx.op = DrawOp::MultiSeg;
         gx.color = darkTheme ? "#33363B" : "#CCCCCC";
@@ -29234,7 +30059,7 @@ void Kernel::appendGrid(std::vector<DrawCmd> &out) const
             if (fabs(wx / sub - round(wx / sub)) < 0.01 && fabs(wx / unit - round(wx / unit)) < 0.01) {
                 continue;   // 主线位置留给主网格
             }
-            float px = (float)view.px(wx);
+            float px = GridSnapPx(view.px(wx));
             gx.pts.push_back(px); gx.pts.push_back(0.0f);
             gx.pts.push_back(px); gx.pts.push_back((float)view.height);
         }
@@ -29242,7 +30067,7 @@ void Kernel::appendGrid(std::vector<DrawCmd> &out) const
             if (fabs(wy / sub - round(wy / sub)) < 0.01 && fabs(wy / unit - round(wy / unit)) < 0.01) {
                 continue;
             }
-            float py = (float)view.py(wy);
+            float py = GridSnapPx(view.py(wy));
             gx.pts.push_back(0.0f); gx.pts.push_back(py);
             gx.pts.push_back((float)view.width); gx.pts.push_back(py);
         }
@@ -29256,12 +30081,12 @@ void Kernel::appendGrid(std::vector<DrawCmd> &out) const
     gm.lineWidth = 0.9f * (float)view.uiScale;
     gm.pts.reserve(64);
     for (double wx = ceil(view.xmin() / unit) * unit; wx <= view.xmax(); wx += unit) {
-        float px = (float)view.px(wx);
+        float px = GridSnapPx(view.px(wx));
         gm.pts.push_back(px); gm.pts.push_back(0.0f);
         gm.pts.push_back(px); gm.pts.push_back((float)view.height);
     }
     for (double wy = ceil(view.ymin() / unit) * unit; wy <= view.ymax(); wy += unit) {
-        float py = (float)view.py(wy);
+        float py = GridSnapPx(view.py(wy));
         gm.pts.push_back(0.0f); gm.pts.push_back(py);
         gm.pts.push_back((float)view.width); gm.pts.push_back(py);
     }
@@ -30305,6 +31130,7 @@ static void EnsureSurfaceMesh(GeoSurface *sf, int N, double D)
     // 指纹：原文 + 参数域 + 引用值（滑条随动重采的唯一触发口径）
     size_t fp = std::hash<std::string>{}(sf->src);
     fp = fp * 1000003u + (sf->parametric ? 1u : 0u);
+    fp = fp * 1000003u + (sf->implicit ? 1u : 0u);
     fp = fp * 1000003u + std::hash<double>{}(sf->u0);
     fp = fp * 1000003u + std::hash<double>{}(sf->u1);
     fp = fp * 1000003u + std::hash<double>{}(sf->v0);
@@ -30319,7 +31145,39 @@ static void EnsureSurfaceMesh(GeoSurface *sf, int N, double D)
     sf->meshWx.assign((size_t)W * W, NAN);
     sf->meshWy.assign((size_t)W * W, NAN);
     sf->meshWz.assign((size_t)W * W, NAN);
-    for (int i = 0; i <= N; ++i) {
+    if (sf->implicit) {
+        // 1.6.5b ImplicitSurface：marching squares 逐 (x,y) 列二分求 f=0 的 z
+        auto evalF = [&sf](double x, double y, double z) -> double {
+            return sf->body.evalXYResolved(x, y,
+                [z](const std::string &nm) -> double {
+                    if (nm == "z") return z;
+                    return NAN;
+                });
+        };
+        for (int i = 0; i <= N; ++i) {
+            for (int j = 0; j <= N; ++j) {
+                const double wx = -D + 2 * D * i / N;
+                const double wy = -D + 2 * D * j / N;
+                // 二分求 z：f(x,y,z)=0，z ∈ [-D, D]
+                double z0 = -D, z1 = D;
+                double f0 = evalF(wx, wy, z0);
+                double f1 = evalF(wx, wy, z1);
+                if (f0 * f1 > 0) continue;  // 同号无解
+                double z = 0;
+                for (int k = 0; k < 40; ++k) {
+                    z = 0.5 * (z0 + z1);
+                    const double fz = evalF(wx, wy, z);
+                    if (fz * f0 <= 0) z1 = z;
+                    else z0 = z;
+                }
+                const size_t k = (size_t)i * W + j;
+                sf->meshWx[k] = wx;
+                sf->meshWy[k] = wy;
+                sf->meshWz[k] = 0.5 * (z0 + z1);
+            }
+        }
+    } else {
+        for (int i = 0; i <= N; ++i) {
         for (int j = 0; j <= N; ++j) {
             double wx, wy, wz;
             if (sf->parametric) {
@@ -30336,6 +31194,7 @@ static void EnsureSurfaceMesh(GeoSurface *sf, int N, double D)
                 sf->meshWy[k] = wy;
                 sf->meshWz[k] = wz;
             }
+        }
         }
     }
     sf->meshN = N;

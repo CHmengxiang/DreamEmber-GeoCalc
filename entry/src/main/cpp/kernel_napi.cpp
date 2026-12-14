@@ -542,11 +542,12 @@ napi_value Kernel3DPreset(napi_env env, napi_callback_info info)
     return ToNapi(env, RenderFrame3D());
 }
 
-// kernelGestureZoom(px, py, factor): string — 以锚点缩放后返回重绘帧
+// kernelGestureZoom(px, py, factor, fast?): string — 以锚点缩放后返回重绘帧。
+// fast=真表示捏合手势进行中：仅本帧降级网格（跳过副网格），抬指后宿主补全量。
 napi_value KernelGestureZoom(napi_env env, napi_callback_info info)
 {
-    size_t argc = 3;
-    napi_value argv[3] = {nullptr, nullptr, nullptr};
+    size_t argc = 4;
+    napi_value argv[4] = {nullptr, nullptr, nullptr, nullptr};
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
     if (argc < 3) {
         napi_throw_error(env, nullptr, "kernelGestureZoom requires (px, py, factor)");
@@ -554,15 +555,21 @@ napi_value KernelGestureZoom(napi_env env, napi_callback_info info)
     }
     double a[3] = {0, 0, 1};
     for (int i = 0; i < 3; ++i) napi_get_value_double(env, argv[i], &a[i]);
+    bool fast = false;
+    if (argc >= 4 && argv[3] != nullptr) napi_get_value_bool(env, argv[3], &fast);
     g_kernel.view.zoomAt(a[0], a[1], a[2]);
-    return ToNapi(env, RenderFrame());
+    g_kernel.gridLOD = fast;
+    napi_value r = ToNapi(env, RenderFrame());
+    g_kernel.gridLOD = false;
+    return r;
 }
 
-// kernelPan(dx, dy): string — 像素平移后返回重绘帧
+// kernelPan(dx, dy, fast?): string — 像素平移后返回重绘帧。
+// fast=真表示平移手势进行中：仅本帧降级网格（跳过副网格），抬指后宿主补全量。
 napi_value KernelPan(napi_env env, napi_callback_info info)
 {
-    size_t argc = 2;
-    napi_value argv[2] = {nullptr, nullptr};
+    size_t argc = 3;
+    napi_value argv[3] = {nullptr, nullptr, nullptr};
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
     if (argc < 2) {
         napi_throw_error(env, nullptr, "kernelPan requires (dx, dy)");
@@ -571,8 +578,13 @@ napi_value KernelPan(napi_env env, napi_callback_info info)
     double dx = 0, dy = 0;
     napi_get_value_double(env, argv[0], &dx);
     napi_get_value_double(env, argv[1], &dy);
+    bool fast = false;
+    if (argc >= 3 && argv[2] != nullptr) napi_get_value_bool(env, argv[2], &fast);
     g_kernel.view.panBy(dx, dy);
-    return ToNapi(env, RenderFrame());
+    g_kernel.gridLOD = fast;
+    napi_value r = ToNapi(env, RenderFrame());
+    g_kernel.gridLOD = false;
+    return r;
 }
 
 // kernelSetOptions(grid, axes): string — 设置面板显示开关，返回重绘帧

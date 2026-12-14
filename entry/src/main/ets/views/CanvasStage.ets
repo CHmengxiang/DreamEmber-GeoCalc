@@ -67,6 +67,9 @@ export struct CanvasStage {
   // 手势切换（捏合/拖点 → 平移）后置 true：首帧 Move 只重定位 lastPan 不平移，
   // 避免 Up 事件 touches[0] 残留已抬手指坐标导致整体跳一下
   private panRebase: boolean = false;
+  // 1.6.5 手势 LOD：平移/捏合进行中置真——Move 帧走 fast 渲染（跳过副网格），
+  // 抬指/取消时补一次全量渲染恢复副网格（真机 MatePad 拖动卡顿优化）
+  private panLOD: boolean = false;
   // 鼠标滚轮缩放（onAxisEvent）：UPDATE 事件间的垂直轴值差
   private axisLastY: number = 0;
   // 长按菜单探测
@@ -364,7 +367,8 @@ export struct CanvasStage {
           if (dist > 10) {
             const factor = dist / this.pinchStartDist;
             if (factor > 0.05 && factor < 20) {
-              this.onFrame(dreamemberKernel.kernelGestureZoom(this.pinchCx, this.pinchCy, factor));
+              this.panLOD = true;
+              this.onFrame(dreamemberKernel.kernelGestureZoom(this.pinchCx, this.pinchCy, factor, true));
               this.pinchStartDist = dist;
               this.pinchCx = (p0[0] + p1[0]) / 2;
               this.pinchCy = (p0[1] + p1[1]) / 2;
@@ -398,8 +402,9 @@ export struct CanvasStage {
               // 手势切换后的首个 Move：只对齐基准点，不平移（防跳变）
               this.panRebase = false;
             } else if (dx !== 0 || dy !== 0) {
-              // 平移量用位图像素传给内核
-              this.onFrame(dreamemberKernel.kernelPan(dx * this.uiScale, dy * this.uiScale));
+              // 平移量用位图像素传给内核；fast=true 走手势 LOD（跳过副网格）
+              this.panLOD = true;
+              this.onFrame(dreamemberKernel.kernelPan(dx * this.uiScale, dy * this.uiScale, true));
             }
             this.lastPanX = t.x;
             this.lastPanY = t.y;
@@ -410,6 +415,13 @@ export struct CanvasStage {
       case TouchType.Up:
       case TouchType.Cancel: {
         this.cancelLongPress();
+        // 1.6.5 手势 LOD 收尾：平移/捏合期间跳过副网格，手势结束（抬指/取消）
+        // 立即补一次全量渲染恢复副网格与完整视觉（仅一帧开销，体感无感）
+        if (this.panLOD) {
+          this.panLOD = false;
+          this.onFrame(dreamemberKernel.kernelRender(
+            this.canvasW, this.canvasH, this.uiScale, this.dark));
+        }
         if (this.mode === 3) {
           // 捏合中抬指：还有手指 → 转平移；全部抬起 → 复位。
           // 注意部分机型 Up 的 touches 仍携带已抬起点，不能只按 length===0 判定

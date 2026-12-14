@@ -307,14 +307,16 @@ bool FnArity(const std::string &n, int &lo, int &hi)
 
 } // namespace
 
-// 命令调用名判定（六十九包②）：tryCommand 分发链全量小写名（1.6.4
-// 全量同步：402 分支名 + 表达式级保留项，min/max 除外——两数形式回落表达式
+// 命令调用名判定（六十九包②）：tryCommand 分发链全量小写名（1.6.5
+// 全量同步：409 分支名 + 表达式级保留项，min/max 除外——两数形式回落表达式
 // 路径，入表会让嵌套数值实参被实化拦截失败）。1.6.3 新增 17 名（统计分解
 // 族 meanx/meany/sdx/sdy/samplesdx/samplesdy/sigmaxx/sigmaxy/sigmayy、
 // fitlinex/fitliney/fitimplicit、zipf、inversezipf/inversepascal/
 // inversehypergeometric/inversebinomialminimumtrials）；1.6.4 新增 11 名
 //（文本族 latex/surdtext/scientifictext/verticaltext/rotatetext/ordinal/
-// replaceall/lettertounicode/texttounicode/unicodetoletter/unicodetotext）。表达式解析遇 Name( 命中
+// replaceall/lettertounicode/texttounicode/unicodetoletter/unicodetotext）；
+// 1.6.5 新增 7 名（几何·3D affineratio/axes/planebisector/top/bottom/
+// ends/height）。表达式解析遇 Name( 命中
 // 此表时不再报「未知函数」，改报命令语义的专用文案（命令不可嵌入表达式/
 // 作为对象引用参与运算）——「Integral(x,1,6)x 在 Integral 右边插字符」类
 // 编辑破坏的报错从误导的「未知函数」改为可理解提示。
@@ -393,6 +395,13 @@ bool IsCommandCallName(const std::string &n)
         "latex", "surdtext", "scientifictext", "verticaltext", "rotatetext",
         "ordinal", "replaceall", "lettertounicode", "texttounicode",
         "unicodetoletter", "unicodetotext",
+        // 171包 1.6.5：几何·3D 体元素 7（affineratio/axes/planebisector/
+        // top/bottom/ends/height）
+        "affineratio", "axes", "planebisector", "top", "bottom", "ends",
+        "height",
+        // 171包 1.6.5b：几何·3D 曲面族 4（side/net/intersectconic/
+        // implicitsurface）
+        "side", "net", "intersectconic", "implicitsurface",
         "if"   // 表达式级 If(条件,则,否则)：防快捷建点改写劫持（If(2>1,3)）
     };
     std::string low;

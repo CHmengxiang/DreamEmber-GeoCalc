@@ -89,6 +89,12 @@ public:
     bool showAxes = true;
     // 深色画布（N3：跟随系统色深；近黑对象反白保证可读性）
     bool darkTheme = false;
+    // 1.6.5 2D 平移/捏合卡顿优化：手势期间的降级渲染开关（仅影响一帧——
+    // kernelPan/kernelGestureZoom 的 fast 参数在渲染前置真、渲染后复位）。
+    // 为真时 appendGrid 跳过副网格（unit/5 的 0.4px 细线，占网格线段 ~80%
+    // 且亚像素抗锯齿最贵），主线/坐标轴/对象照常绘制；抬指后宿主补一次
+    // 全量渲染恢复副网格。
+    bool gridLOD = false;
 
     // 角度单位（.ggb <kernel><angleUnit val="degree|radian"> 读侧）：内核内部
     // 统一度制（Rotate/GeoAngle/动画均为度）。radian 文件重放前把保存的数值

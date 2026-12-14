@@ -28,8 +28,8 @@ export const kernelToolTap3D: (px: number, py: number) => string;
 export const kernelPickPoint: (px: number, py: number) => string;
 export const kernelDragPointTo: (px: number, py: number) => string;
 export const kernelEndDrag: () => void;
-export const kernelGestureZoom: (px: number, py: number, factor: number) => string;
-export const kernelPan: (dx: number, dy: number) => string;
+export const kernelGestureZoom: (px: number, py: number, factor: number, fast?: boolean) => string;
+export const kernelPan: (dx: number, dy: number, fast?: boolean) => string;
 
 // N3 菜单/设置
 export const kernelSetOptions: (grid: boolean, axes: boolean) => string;

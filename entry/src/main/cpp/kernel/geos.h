@@ -675,6 +675,7 @@ public:
     // 模式解析，uName/vName 与滑条引用统一走 resolver 查值回调（复用
     // evalXYResolved，无 Expr API 改动；分量含原生 x/y 直接拒绝）
     bool parametric = false;
+    bool implicit = false;               // 1.6.5 ImplicitSurface：body=f(x,y,z)，marching cubes
     std::string uName = "u", vName = "v";
     Expr ex, ey, ez;                    // x/y/z 分量（parametric 时有效）
     double u0 = 0, u1 = 1, v0 = 0, v1 = 1;   // 参数范围（缓存值，update 刷新）
