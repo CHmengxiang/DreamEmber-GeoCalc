@@ -186,7 +186,7 @@ struct About {
               .fontWeight(FontWeight.Medium)
               .fontColor(this.cText())
               .margin({ bottom: 8 })
-            Text('CH梦想')
+            Text('杨丰玮')
               .fontSize(14)
               .fontColor(this.cSub())
               .lineHeight(22)

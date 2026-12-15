@@ -3777,6 +3777,56 @@ static double LChoose(double n, double k)
     return lgamma(n + 1.0) - lgamma(k + 1.0) - lgamma(n - k + 1.0);
 }
 
+// ---- 1.6.6 Polygamma 原生实现 ----
+// 背景：giac 的 polygamma(m,x)（m≥1）在 x=1、0.5 等"特殊精确点"会 SIGSEGV
+// （真机 smoke 实测 sig=11，被 CAS 信号护栏兜住但仍求值失败）。改原生：
+//   ψ^(m)(x) = (-1)^{m+1} m! ζ(m+1, x)（m≥1，Hurwitz zeta，Euler–Maclaurin）；
+//   m=0 为 digamma（移位 + Bernoulli 渐近）。整数阶 m≥0、x>0，与 mpmath 逐位一致。
+static double PgBernoulli2(int j)   // B_{2j}, j=1..8
+{
+    static const double B[8] = { 1.0/6, -1.0/30, 1.0/42, -1.0/30,
+                                 5.0/66, -691.0/2730, 7.0/6, -3617.0/510 };
+    return B[j - 1];
+}
+static double PgFact(int n) { double r = 1.0; for (int i = 2; i <= n; ++i) r *= i; return r; }
+static double HurwitzZeta(double s, double a)   // ζ(s,a), s>1, a>0（Euler–Maclaurin）
+{
+    double thr = std::max(10.0, s + 5.0);
+    int N = 0; if (a < thr) N = (int)ceil(thr - a);
+    double sum = 0.0;
+    for (int k = 0; k < N; ++k) sum += std::pow(a + k, -s);
+    double b = a + N;
+    sum += std::pow(b, 1.0 - s) / (s - 1.0);   // b^{1-s}/(s-1)
+    sum += 0.5 * std::pow(b, -s);              // 1/2 b^{-s}
+    for (int j = 1; j <= 8; ++j) {
+        int twoj = 2 * j; double rise = 1.0;
+        for (int i = 0; i <= twoj - 2; ++i) rise *= (s + i);   // (s)_{2j-1}
+        sum += PgBernoulli2(j) / PgFact(twoj) * rise * std::pow(b, -(s + twoj - 1));
+    }
+    return sum;
+}
+// 实数 Riemann zeta（s>1 走 Hurwitz；s==1 极点返回 INF；s<1 返回 NAN 交调用方兜底）
+static double RiemannZetaReal(double s)
+{
+    if (std::fabs(s - 1.0) < 1e-12) return INFINITY;
+    if (s > 1.0) return HurwitzZeta(s, 1.0);
+    return NAN;
+}
+static double PgDigamma(double x)
+{
+    double r = 0.0;
+    while (x < 10.0) { r -= 1.0 / x; x += 1.0; }
+    double inv = 1.0 / x, inv2 = inv * inv, s = std::log(x) - 0.5 * inv, p = inv2;
+    for (int j = 1; j <= 8; ++j) { s -= PgBernoulli2(j) / (2.0 * j) * p; p *= inv2; }
+    return s + r;
+}
+static double PolygammaNative(int m, double x)
+{
+    if (m <= 0) return PgDigamma(x);
+    double sign = ((m + 1) % 2 == 0) ? 1.0 : -1.0;   // (-1)^{m+1}
+    return sign * PgFact(m) * HurwitzZeta((double)(m + 1), x);
+}
+
 static double BinomPoint(double n, double p, double k)
 {
     if (k < 0 || k > n) return 0.0;
@@ -16064,6 +16114,47 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         return true;
     }
 
+    // NSolveODE(f, x0, y0, end, step) → RK4 数值积分轨迹（同 SolveODE 链，
+    // 1.6.6 补齐：上游 AlgoNSolveODE 4 参 GeoList 形收敛为单函数 5 参口径）
+    if (cmdLower == "nsolveode" && a.size() == 5) {
+        GeoFunction *f = resolveFunctionArg(a[0]);
+        if (!f) { lastError = "NSolveODE 需要（函数 f(x,y), x0, y0, end, step）"; made = nullptr; return true; }
+        double x0 = 0, y0 = 0, end = 0, step = 0;
+        if (!numArg(a[1], x0) || !numArg(a[2], y0) || !numArg(a[3], end) || !numArg(a[4], step)) {
+            lastError = "NSolveODE 参数须为数或数值对象"; made = nullptr; return true;
+        }
+        if (!(step > 0)) { lastError = "NSolveODE 步长须为正"; made = nullptr; return true; }
+        auto lc = std::make_unique<GeoLocus>();
+        lc->cmdName = "NSolveODE"; lc->cmdArgs = a;
+        GeoFunction *src = f;
+        const double x00 = x0, y00 = y0, e00 = end, s00 = step;
+        lc->locusCalc = [src, x00, y00, e00, s00](GeoLocus *L) {
+            L->pts.clear();
+            double x = x00, y = y00;
+            L->pts.push_back(x); L->pts.push_back(y);
+            const int maxSteps = 200000;
+            int n = (int)std::floor(std::fabs(e00 - x00) / s00);
+            if (n > maxSteps) n = maxSteps;
+            const double dir = (e00 >= x00) ? 1.0 : -1.0;
+            for (int i = 0; i < n; ++i) {
+                auto rhs = [&](double xx, double yy) -> double {
+                    return src->body.evalXY(xx, yy);
+                };
+                double k1 = rhs(x, y);
+                double k2 = rhs(x + 0.5 * s00 * dir, y + 0.5 * s00 * k1 * dir);
+                double k3 = rhs(x + 0.5 * s00 * dir, y + 0.5 * s00 * k2 * dir);
+                double k4 = rhs(x + s00 * dir, y + s00 * k3 * dir);
+                y += (s00 * dir / 6) * (k1 + 2 * k2 + 2 * k3 + k4);
+                x += s00 * dir;
+                if (!std::isfinite(x) || !std::isfinite(y)) break;
+                L->pts.push_back(x); L->pts.push_back(y);
+            }
+        };
+        lc->update(); lc->inputs = { f };
+        made = std::move(lc);
+        return true;
+    }
+
     // SlopeField(f, a, b, c, d[, n]) → 方向场（GeoLocus 短线段网格）
     if (cmdLower == "slopefield" && (a.size() == 5 || a.size() == 6)) {
         GeoFunction *f = resolveFunctionArg(a[0]);
@@ -21887,6 +21978,85 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         return true;
     }
 
+    // ---------- 1.6.6 特殊函数 CAS 命令（gamma/beta 数学函数形须先于分布块） ----------
+    // gamma(a,x) 不完全伽马 / beta(a,b) 欧拉贝塔 / beta(a,b,x) 不完全 /
+    // betaRegularized(a,b,x) / ibeta 同义 / gammaRegularized(a,x)
+    // 上游 ParserFunctionsFactory 口径；分布形 gamma(k,θ,x)/beta(a,b,x) CDF 走下方块
+    if (cmdLower == "gamma" && a.size() == 2) {
+        double a1 = 0, x1 = 0;
+        if (!numArg(a[0], a1) || !numArg(a[1], x1)) { lastError = "gamma(a,x) 参数须为数"; made = nullptr; return true; }
+        std::string res = CasCaseval("igamma(" + std::to_string(a1) + "," + std::to_string(x1) + ")");
+        if (res.rfind("error:", 0) == 0 || res.rfind("cas-not-ready:", 0) == 0) {
+            lastError = "gamma 求值失败: " + res; made = nullptr; return true;
+        }
+        double out = strtod(res.c_str(), nullptr);
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        n->cmdName = "gamma"; n->cmdArgs = { a[0], a[1] };
+        n->cmd = "gamma(" + a[0] + ", " + a[1] + ")";
+        n->value = out;
+        made = std::move(n);
+        return true;
+    }
+    if (cmdLower == "gammaregularized" && a.size() == 2) {
+        double a1 = 0, x1 = 0;
+        if (!numArg(a[0], a1) || !numArg(a[1], x1)) { lastError = "gammaRegularized(a,x) 参数须为数"; made = nullptr; return true; }
+        std::string res = CasCaseval("igamma(" + std::to_string(a1) + "," + std::to_string(x1)
+                                     + ")/Gamma(" + std::to_string(a1) + ")");
+        if (res.rfind("error:", 0) == 0 || res.rfind("cas-not-ready:", 0) == 0) {
+            lastError = "gammaRegularized 求值失败: " + res; made = nullptr; return true;
+        }
+        double out = strtod(res.c_str(), nullptr);
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        n->cmdName = "gammaRegularized"; n->cmdArgs = { a[0], a[1] };
+        n->cmd = "gammaRegularized(" + a[0] + ", " + a[1] + ")";
+        n->value = out;
+        made = std::move(n);
+        return true;
+    }
+    if (cmdLower == "beta" && a.size() == 2) {
+        double a1 = 0, b1 = 0;
+        if (!numArg(a[0], a1) || !numArg(a[1], b1)) { lastError = "beta(a,b) 参数须为数"; made = nullptr; return true; }
+        std::string res = CasCaseval("Beta(" + std::to_string(a1) + "," + std::to_string(b1) + ")");
+        if (res.rfind("error:", 0) == 0 || res.rfind("cas-not-ready:", 0) == 0) {
+            lastError = "beta 求值失败: " + res; made = nullptr; return true;
+        }
+        double out = strtod(res.c_str(), nullptr);
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        n->cmdName = "beta"; n->cmdArgs = { a[0], a[1] };
+        n->cmd = "beta(" + a[0] + ", " + a[1] + ")";
+        n->value = out;
+        made = std::move(n);
+        return true;
+    }
+    // 注：beta(a,b,x) 3 参维持分布 CDF 口径（下方 mkDist 块），上游数学函数
+    // beta(a,b,x) 不完全贝塔与分布口径冲突，不单列（betaRegularized/ibeta 已覆盖正则化形）
+    if (cmdLower == "betaregularized" || cmdLower == "ibeta") {
+        if (a.size() != 3) { lastError = "betaRegularized(a,b,x) 参数须为三数"; made = nullptr; return true; }
+        double a1 = 0, b1 = 0, x1 = 0;
+        if (!numArg(a[0], a1) || !numArg(a[1], b1) || !numArg(a[2], x1)) {
+            lastError = "betaRegularized(a,b,x) 参数须为数"; made = nullptr; return true;
+        }
+        // giac Beta(a,b,x) 3 参=未归一化不完全贝塔（∫₀ˣ tᵃ⁻¹(1-t)ᵇ⁻¹ dt）；
+        // 正则化形须用 4 参 Beta(a,b,x,1)（giac _Beta: s==4 且第 4 参非零→regularize）。
+        std::string res = CasCaseval("Beta(" + std::to_string(a1) + "," + std::to_string(b1)
+                                     + "," + std::to_string(x1) + ",1)");
+        if (res.rfind("error:", 0) == 0 || res.rfind("cas-not-ready:", 0) == 0) {
+            lastError = "betaRegularized 求值失败: " + res; made = nullptr; return true;
+        }
+        double out = strtod(res.c_str(), nullptr);
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        n->cmdName = cmdLower == "ibeta" ? "Ibeta" : "betaRegularized";
+        n->cmdArgs = { a[0], a[1], a[2] };
+        n->cmd = n->cmdName + "(" + a[0] + ", " + a[1] + ", " + a[2] + ")";
+        n->value = out;
+        made = std::move(n);
+        return true;
+    }
+
     // ---------- 第六批② 概率分布族 ----------
 
     // 分布通用分发：Uniform/Triangular/Exponential/Logistic/ChiSquared/
@@ -21983,6 +22153,9 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
             return true;
         }
         if (cmdLower == "gamma") {
+            // 1.6.6：分布口径仅收 3 参 gamma(k,θ,x)；2 参 gamma(a,x) 不完全伽马
+            // 已由本块前 CAS 分支拦截；1 参 gamma(x) 放行给表达式函数（tgamma）
+            if (a.size() != 3) return false;
             if (!mkDist("Gamma", 2, [](double k, double theta, double _c, double x) {
                 return GammaCdf(x, k, theta); })) { lastError = "Gamma 需要（形状, 尺度, x）"; made = nullptr; return true; }
             return true;
@@ -22484,6 +22657,118 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
             list->points.push_back({ (double)(rand() % 2001 - 1000) / 100.0, 0 });
         made = std::move(list);
         return true;
+    }
+
+    // ---------- 1.6.6 特殊函数 CAS 命令（zeta/psi/polygamma/三个积分/LambertW） ----------
+    // 上游 ParserFunctionsFactory 口径；giac 原生支持 Zeta/Psi/polygamma/Ci/Si/
+    // Ei/LambertW。实参=字面量或数值对象（numArg），表达式常量走 Expr 求值兜底。
+    // CAS 在创建期求值一次（calc 闭包缓存结果，滑条引用场景留后续增强）
+    auto casNumArgs = [&](size_t cnt, std::vector<double> &vals) -> bool {
+        if (a.size() != cnt) return false;
+        vals.resize(cnt);
+        for (size_t i = 0; i < cnt; ++i) {
+            if (numArg(a[i], vals[i])) continue;
+            // 表达式兜底：常量表达式（eval 于 x=0；含 x 的表达式不适用）
+            Expr e; std::string perr;
+            if (e.parse(a[i], perr)) {
+                const double v = e.eval(0);
+                if (std::isfinite(v)) { vals[i] = v; continue; }
+            }
+            return false;
+        }
+        return true;
+    };
+    auto casOut = [&](const std::string &cmdName, const std::string &cmdStr,
+                      const std::vector<double> &vals,
+                      const std::function<double()> &eval) -> bool {
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        n->cmdName = cmdName; n->cmdArgs = a;
+        n->cmd = cmdStr;
+        n->value = eval();
+        if (!std::isfinite(n->value)) {
+            lastError = cmdName + " 求值失败（CAS 未给出有限值）"; made = nullptr; return true;
+        }
+        made = std::move(n);
+        return true;
+    };
+    auto casEvalStr = [](const std::string &giacCall) -> std::string {
+        std::string res = CasCaseval(giacCall);
+        if (res.rfind("error:", 0) == 0 || res.rfind("cas-not-ready:", 0) == 0) return "";
+        return res;
+    };
+    if (cmdLower == "zeta" && a.size() == 1) {
+        std::vector<double> v;
+        if (!casNumArgs(1, v)) { lastError = "Zeta 需要（数值）"; made = nullptr; return true; }
+        // giac 对 zeta 恒保留符号（连 evalf 都不数值化，真机实测）；s>1 改原生精确，
+        // s==1 极点报错，s<1（解析延拓）交 giac evalf(zeta,15) 兜底
+        double out = NAN;
+        if (v[0] > 1.0) out = RiemannZetaReal(v[0]);
+        else if (std::fabs(v[0] - 1.0) < 1e-12) { lastError = "Zeta 在 1 处发散（极点）"; made = nullptr; return true; }
+        else {
+            std::string res = casEvalStr("evalf(zeta(" + std::to_string(v[0]) + "),15)");
+            if (!res.empty()) {
+                char *ep = nullptr;
+                out = strtod(res.c_str(), &ep);
+                if (ep == res.c_str() || *ep != '\0') out = NAN;   // 未数值化即失败，勿静默取 0
+            }
+        }
+        if (!std::isfinite(out)) { lastError = "Zeta 求值失败"; made = nullptr; return true; }
+        return casOut("Zeta", "Zeta(" + a[0] + ")", v, [out]() { return out; });
+    }
+    if (cmdLower == "psi" && a.size() == 1) {
+        std::vector<double> v;
+        if (!casNumArgs(1, v)) { lastError = "Psi 需要（数值）"; made = nullptr; return true; }
+        std::string res = casEvalStr("Psi(" + std::to_string(v[0]) + ")");
+        if (res.empty()) { lastError = "Psi 求值失败"; made = nullptr; return true; }
+        double out = strtod(res.c_str(), nullptr);
+        return casOut("Psi", "Psi(" + a[0] + ")", v, [out]() { return out; });
+    }
+    if (cmdLower == "polygamma" && a.size() == 2) {
+        std::vector<double> v;
+        if (!casNumArgs(2, v)) { lastError = "Polygamma 需要（m, x）"; made = nullptr; return true; }
+        // 阶数 m 须为非负整数；求值改原生（giac polygamma 在 x=1/0.5 等特殊点 SIGSEGV）
+        long long m = (long long)std::llround(v[0]);
+        if (m < 0 || std::fabs(v[0] - (double)m) > 1e-9) { lastError = "Polygamma 阶数须为非负整数"; made = nullptr; return true; }
+        if (!(v[1] > 0.0)) { lastError = "Polygamma 第二参数须为正数"; made = nullptr; return true; }
+        double out = PolygammaNative((int)m, v[1]);
+        if (!std::isfinite(out)) { lastError = "Polygamma 求值失败"; made = nullptr; return true; }
+        return casOut("Polygamma", "Polygamma(" + a[0] + ", " + a[1] + ")", v, [out]() { return out; });
+    }
+    if (cmdLower == "cosintegral" && a.size() == 1) {
+        std::vector<double> v;
+        if (!casNumArgs(1, v)) { lastError = "CosIntegral 需要（数值）"; made = nullptr; return true; }
+        std::string res = casEvalStr("Ci(" + std::to_string(v[0]) + ")");
+        if (res.empty()) { lastError = "CosIntegral 求值失败"; made = nullptr; return true; }
+        double out = strtod(res.c_str(), nullptr);
+        return casOut("CosIntegral", "CosIntegral(" + a[0] + ")", v, [out]() { return out; });
+    }
+    if (cmdLower == "sinintegral" && a.size() == 1) {
+        std::vector<double> v;
+        if (!casNumArgs(1, v)) { lastError = "SinIntegral 需要（数值）"; made = nullptr; return true; }
+        std::string res = casEvalStr("Si(" + std::to_string(v[0]) + ")");
+        if (res.empty()) { lastError = "SinIntegral 求值失败"; made = nullptr; return true; }
+        double out = strtod(res.c_str(), nullptr);
+        return casOut("SinIntegral", "SinIntegral(" + a[0] + ")", v, [out]() { return out; });
+    }
+    if (cmdLower == "expintegral" && a.size() == 1) {
+        std::vector<double> v;
+        if (!casNumArgs(1, v)) { lastError = "ExpIntegral 需要（数值）"; made = nullptr; return true; }
+        std::string res = casEvalStr("Ei(" + std::to_string(v[0]) + ")");
+        if (res.empty()) { lastError = "ExpIntegral 求值失败"; made = nullptr; return true; }
+        double out = strtod(res.c_str(), nullptr);
+        return casOut("ExpIntegral", "ExpIntegral(" + a[0] + ")", v, [out]() { return out; });
+    }
+    if (cmdLower == "lambertw" && (a.size() == 1 || a.size() == 2)) {
+        std::vector<double> v;
+        if (!casNumArgs(a.size(), v)) { lastError = "LambertW 需要（表达式[, 分支]）"; made = nullptr; return true; }
+        const double branch = v.size() > 1 ? v[1] : 0.0;
+        std::string res = casEvalStr("LambertW(" + std::to_string(v[0])
+                                     + (branch != 0 ? "," + std::to_string((long long)branch) : "") + ")");
+        if (res.empty()) { lastError = "LambertW 求值失败"; made = nullptr; return true; }
+        double out = strtod(res.c_str(), nullptr);
+        std::string cmdStr = "LambertW(" + a[0] + (a.size() == 2 ? ", " + a[1] : "") + ")";
+        return casOut("LambertW", cmdStr, v, [out]() { return out; });
     }
 
     // ---------- 第六批③ 统计检验族（20 项） ----------

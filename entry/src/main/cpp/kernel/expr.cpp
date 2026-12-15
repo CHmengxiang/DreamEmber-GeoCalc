@@ -298,7 +298,10 @@ bool FnArity(const std::string &n, int &lo, int &hi)
                                   "asind", "arcsind", "acosd", "arccosd", "atand",
                                   "arctand", "atan2d", "arctan2d", "arcsin", "arccos",
                                   "arctan", "arcsinh", "arccosh", "arctanh", "arctan2",
-                                  "cotanh", "ld", "lg", "real", "imaginary" };
+                                  "cotanh", "ld", "lg", "real", "imaginary",
+                                  // 1.6.6：特殊函数原生单参（erf/gamma/Heaviside/Dirac）
+                                  // gamma(a,x) 双参走 CAS 命令不进 FnArity
+                                  "erf", "gamma", "heaviside", "dirac" };
     for (const char *f : kFns) {
         if (low == f) return true;
     }
@@ -402,6 +405,12 @@ bool IsCommandCallName(const std::string &n)
         // 171包 1.6.5b：几何·3D 曲面族 4（side/net/intersectconic/
         // implicitsurface）
         "side", "net", "intersectconic", "implicitsurface",
+        // 1.6.6：微积分与特殊函数收尾批（nsolveode/zeta/psi/polygamma/
+        // lambertw/cosintegral/sinintegral/expintegral/gammaregularized/
+        // betaregularized/ibeta）
+        "nsolveode", "zeta", "psi", "polygamma", "lambertw",
+        "cosintegral", "sinintegral", "expintegral", "gammaregularized",
+        "betaregularized", "ibeta",
         "if"   // 表达式级 If(条件,则,否则)：防快捷建点改写劫持（If(2>1,3)）
     };
     std::string low;
@@ -561,6 +570,12 @@ double CallFnN(const std::string &n, const double *v, int argc)
         }
         if (n == "real") return x;
         if (n == "imaginary") return 0.0;
+        // 1.6.6：特殊函数原生实现（erf=C99 erf()、gamma=C99 tgamma()、
+        // Heaviside=阶跃、Dirac=δ（x≠0 返 0，x=0 返 INF——教学场景用 0 兜底）
+        if (n == "erf") return erf(x);
+        if (n == "gamma") return tgamma(x);
+        if (n == "heaviside") return x >= 0 ? 1.0 : 0.0;
+        if (n == "dirac") return (x == 0.0) ? INFINITY : 0.0;
         return NAN;
     }
     // 双参（N6）
