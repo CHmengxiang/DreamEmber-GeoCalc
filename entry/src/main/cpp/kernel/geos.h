@@ -65,6 +65,26 @@ public:
     // 1.1.3.11 三维变换像标记（image 线段/射线/向量端点为空，is3D 探测
     // 失效——2D 渲染/拾取按此跳绘，避免 3D 像投影进 2D 视图）
     bool lives3D = false;
+    // 1.6.8 子批四 样式/脚本族（上游 GeoElement 同名属性子集）
+    bool fixed = false;          // SetFixed：拖动/滑动条拒绝（XML <fixed val>）
+    bool labelVisible = true;    // ShowLabel（XML <show label="…">）
+    int labelMode = 0;           // SetLabelMode：0 名称 1 名称+值 2 值 3 标题
+    std::string caption;         // SetCaption（labelMode=3 时显示；XML <caption val>）
+    int lineStyleType = 0;       // SetLineStyle 索引：0 实线 1 长虚 2 短虚 3 点线
+                                 // 4 点划（XML <lineStyle type>；渲染走内核几何
+                                 // 切段 MultiSeg，帧协议不变）
+    int lineOpacity = 100;       // SetLineOpacity 0..100（<100 时描边色转 rgba）
+    int deco = 0;                // SetDecoration：角/线段装饰形（0..4；本内核渲染
+                                 // 暂无装饰形，仅存档往返）
+    int tooltipMode = 0;          // SetTooltipMode（本内核无悬浮提示 UI，仅存档）
+    std::string fillImage;       // SetImage：可填充对象的填充图片 mediaName
+                                 //（本内核填充仍为平色，仅存档往返）
+    // SetDynamicColor 分量表达式（0..255；空=无。recomputeAll 尾部经 Expr
+    // 求值回写 color——引用按 label 现查，无悬垂）。dynA（0..1）回写
+    // lineOpacity 百分比
+    std::string dynR, dynG, dynB, dynA;
+    std::string condShow;        // SetConditionToShowObject：布尔对象 label
+                                 //（recomputeAll 尾部按其值控 visible）
 
     virtual void update() {}
     // 代数区"值"列：点坐标/线方程/长度/表达式等
@@ -92,6 +112,10 @@ public:
     double z = 0;                   // 1.0.8.1 三维 z（is3D=false 恒 0）
     bool is3D = false;              // 三维点标记（(x,y,z) 解析/Sphere 等命令置位）
     int pointSize = 5;              // 上游 DEFAULT_POINT_SIZE
+    // 1.6.8 子批四 SetPointStyle（上游 EuclidianStyleConstants 口径）：
+    // 0 实心点 1 叉× 2 空心圆 3 加号+ 4 实心菱 5 空心菱 6..9 三角(北/南/
+    // 东/西) 10 无描边(同实心点)。渲染在 render()/render3D 点分支按此分发
+    int pointStyle = 0;
     bool isFree = true;
     // 依随点重算闭包（Intersect/变换像等；calc 为空时退回 Midpoint 语义）
     std::function<void(GeoPoint *)> calc;
@@ -604,6 +628,11 @@ public:
     bool isLaTeX = false;
     double fontScale = 1.0;
     int fontStyle = 0;
+    // 1.6.8 子批四 SetBackgroundColor（上游 CmdSetBackgroundColor=文本背景
+    // 色）：hasBg 时渲染在文本下先发 TextBg 指令（帧协议 'b'，绘制端
+    // measureText 量宽画底衬矩形）
+    bool hasBg = false;
+    GeoColor bg{255, 255, 255};
 
     void update() override
     {
@@ -666,6 +695,9 @@ public:
     GeoSurface() : GeoElement(GeoType::Surface) { color = {0x2C, 0x6B, 0xD4}; }
     std::string src;            // 规范化后的表达式原文（定义列回填用）
     Expr body;
+    // 1.6.8 子批四 SetLevelOfDetail（上游 SurfaceEvaluable.setLevelOfDetail）：
+    // false=SPEED（渲染采样密度减半），true=QUALITY（默认）
+    bool lodQuality = true;
     // 填充不透明度（曲面网格四边形填充；上游 3D 曲面默认较淡）
     double fillAlpha = 0.45;
     // 滑条/数值引用（refs 模式解析；inputs 同步注册保证级联删除与重算，
@@ -976,8 +1008,13 @@ public:
     double fkey = -1e18;             // 域+引用现值指纹
     bool ok = false;
     // 单参数求值：t/滑条引用按名回填（GeoSurface::evalUV 同机制）
+    // 1.6.7 阶段三：altT 非空时走自定义求值闭包（ParametricDerivative
+    // 数值导数曲线等派生曲线——分量无 Expr，按源曲线数值微分生成），
+    // 优先于 Expr 分量求值；update 采样与绘制均经 evalT，故一处生效。
+    std::function<void(double, double &, double &, double &)> altT;
     void evalT(double t, double &ox, double &oy, double &oz) const
     {
+        if (altT) { altT(t, ox, oy, oz); return; }
         auto res = [this, t](const std::string &nm) -> double {
             if (nm == tName) return t;
             for (const auto &d : refDeps) {

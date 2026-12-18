@@ -103,6 +103,8 @@ void AppendCmd(std::string &out, const dreamember::DrawCmd &c)
     case dreamember::DrawOp::FillCircle: op = 'f'; break;
     case dreamember::DrawOp::Text: op = 't'; break;
     case dreamember::DrawOp::TextHalo: op = 'w'; break;
+    case dreamember::DrawOp::TextBg: op = 'b'; break;   // 1.6.8 子批四
+                                                       // SetBackgroundColor 文本背景衬
     case dreamember::DrawOp::Arc: op = 'a'; break;
     case dreamember::DrawOp::FillPoly: op = 'y'; break;
     case dreamember::DrawOp::Image: op = 'g'; break;   // 158包 图片（实机黑线根因：
@@ -115,6 +117,7 @@ void AppendCmd(std::string &out, const dreamember::DrawCmd &c)
     out += std::to_string(c.lineWidth);
     out.push_back('|');
     if (c.op == dreamember::DrawOp::Text || c.op == dreamember::DrawOp::TextHalo
+        || c.op == dreamember::DrawOp::TextBg
         || c.op == dreamember::DrawOp::Image) {
         AppendEsc(out, c.text);
         out.push_back('|');
@@ -366,6 +369,14 @@ napi_value KernelViewInfo(napi_env env, napi_callback_info)
     return ToNapi(env, std::string(b));
 }
 
+// kernelWant3D(): string — 1.6.8 子批四 SetPerspective 的 UI 切换信号
+//（"1"=应开 3D 视图 "0"=应回 2D；本内核无内核→UI 推送，CanvasView 在
+// input() 后轮询比对 view3dOn）
+napi_value KernelWant3D(napi_env env, napi_callback_info)
+{
+    return ToNapi(env, std::string(g_kernel.want3D ? "1" : "0"));
+}
+
 // ---- 1.0.8.1 三维视图 NAPI（协议与 2D 同一套帧文本） ----
 
 // kernelRender3D(w, h, uiScale, dark): string — 3D 画布尺寸 + 比例 + 深色，
@@ -408,6 +419,19 @@ napi_value Kernel3DRotate(napi_env env, napi_callback_info info)
     napi_get_value_double(env, argv[0], &dx);
     napi_get_value_double(env, argv[1], &dy);
     g_kernel.view3d.rotateBy(dx, dy);
+    return ToNapi(env, RenderFrame3D());
+}
+
+// kernel3DSpin(): string — 1.6.8 子批四 SetSpinSpeed 自旋步进：按
+// view3d.spinSpeed 推进 yaw 一帧并返回重绘帧；speed=0 返回空串（ETS
+// 定时器见空串即跳过——空转零渲染开销）
+napi_value Kernel3DSpin(napi_env env, napi_callback_info)
+{
+    if (g_kernel.view3d.spinSpeed == 0.0) {
+        return ToNapi(env, std::string());
+    }
+    // rotateBy 口径 yaw -= dx*0.4 → 增 yaw 需负 dx
+    g_kernel.view3d.rotateBy(-g_kernel.view3d.spinSpeed / 0.4, 0.0);
     return ToNapi(env, RenderFrame3D());
 }
 
@@ -1232,6 +1256,7 @@ void DreamemberRegisterKernelApis(napi_env env, napi_value exports)
         { "kernelRender", nullptr, KernelRender, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "kernelRender3D", nullptr, KernelRender3D, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "kernel3DRotate", nullptr, Kernel3DRotate, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "kernel3DSpin", nullptr, Kernel3DSpin, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "kernel3DZoom", nullptr, Kernel3DZoom, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "kernel3DReset", nullptr, Kernel3DReset, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "kernel3DPan", nullptr, Kernel3DPan, nullptr, nullptr, nullptr, napi_default, nullptr },
@@ -1257,6 +1282,7 @@ void DreamemberRegisterKernelApis(napi_env env, napi_value exports)
         { "kernelSetMedia", nullptr, KernelSetMedia, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "kernelGetMedia", nullptr, KernelGetMedia, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "kernelViewInfo", nullptr, KernelViewInfo, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "kernelWant3D", nullptr, KernelWant3D, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "kernelTool", nullptr, KernelTool, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "kernelToolTap", nullptr, KernelToolTap, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "kernelToolTap3D", nullptr, KernelToolTap3D, nullptr, nullptr, nullptr, napi_default, nullptr },

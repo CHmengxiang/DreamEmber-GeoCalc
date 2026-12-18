@@ -809,7 +809,9 @@ export struct CanvasView {
       const lw = parseFloat(parts[2]);
       let text = '';
       let coordsStr = parts[3];
-      if (op === 't' || op === 'g' || op === 'w') {
+      if (op === 't' || op === 'g' || op === 'w' || op === 'b') {
+        // 1.6.8 子批四：'b'（TextBg）同携文本字段（此前漏列 → 底衬指令
+        // 解析恒空转，冒烟像素证据抓出后补）
         // 1.5.9 冒烟修复（一百九十九包）：'w'（TextHalo）同携文本字段，
         // 此前漏读 → 底衬指令解析恒空转（text.length===0 即 break）。
         // 传输层 \n/\r 转义为 &#10;/&#13;（kernel_napi AppendEsc），此处
@@ -905,6 +907,28 @@ export struct CanvasView {
             this.ctx.font = this.plainFont(Math.round(14 * this.uiScale * scW), stW);
             this.ctx.strokeText(text, nums[0], nums[1]);
           }
+          break;
+        }
+        case 'b': {
+          // 1.6.8 子批四 SetBackgroundColor：文本背景衬（正文指令前到达）。
+          // measureText 量宽（LaTeX/混排按源码近似量宽——底衬盒取纯文本
+          // 口径）；多行按行数叠高，基线 y 上提 ascent、下含 descent
+          if (text.length === 0 || nums.length < 2) {
+            break;
+          }
+          const stB = nums.length >= 3 ? Math.round(nums[2]) : 0;
+          const scB = nums.length >= 4 ? nums[3] / 100 : 1;
+          const fsB = Math.round(14 * this.uiScale * scB);
+          this.ctx.font = this.plainFont(fsB, stB);
+          let wB = 0;
+          const linesB = text.split('\n');
+          for (const lnB of linesB) {
+            wB = Math.max(wB, this.ctx.measureText(lnB).width);
+          }
+          const padB = 2 * this.uiScale;
+          this.ctx.fillStyle = color;
+          this.ctx.fillRect(nums[0] - padB, nums[1] - fsB - padB,
+            wB + 2 * padB, fsB * 1.25 * linesB.length + 2 * padB);
           break;
         }
         case 'a':
@@ -1345,10 +1369,26 @@ export struct CanvasView {
     }
     this.syncAlgebra(r);
     this.refresh();
+    // 1.6.8 子批四 SetPerspective：内核透视信号轮询（无内核→UI 推送通道，
+    // 每次输入后比对一次；SetPerspective("3D") 即切 3D 视图）
+    this.applyPerspective();
     if (dreamemberKernel.kernelAnyAnimating() === '1') {
       this.startAnimTicker();
     }
     return '';
+  }
+
+  // SetPerspective 信号比对：want3D 与当前 view3dOn 不一致时切换
+  private applyPerspective(): void {
+    try {
+      const want: string = dreamemberKernel.kernelWant3D();
+      const wantOn = want === '1';
+      if (wantOn !== this.view3dOn) {
+        AppStorage.setOrCreate('view3dOn', wantOn);
+      }
+    } catch (err) {
+      // NAPI 未就绪：跳过
+    }
   }
 
   public deleteObj(label: string): void {

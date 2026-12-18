@@ -12,6 +12,7 @@
 #include <array>
 #include <limits>
 #include <set>
+#include <ctime>
 
 namespace dreamember {
 
@@ -41,6 +42,92 @@ std::string ObjectColor(const GeoColor &c, bool dark)
     if (lum < 80) return "#E8EAED";
     return ColorHex(c);
 }
+
+// 1.6.8 子批四 标签合成（ShowLabel/SetLabelMode/SetCaption 消费）：
+// labelVisible 关=返回 false（调用方不发指令）；labelMode 0 名称 1 名称+值
+// 2 值 3 标题（空标题回退名称）。fallback=各对象现行的默认标签文本
+//（点/线类=标签；角=度数值——保持既有口径不受 labelMode 改写）
+static bool LabelCmdText(const GeoElement *g, const std::string &fallback,
+                         std::string &text)
+{
+    if (!g->labelVisible) return false;
+    switch (g->labelMode) {
+    case 1: text = g->label + "=" + g->valueText(); break;
+    case 2: text = g->valueText(); break;
+    case 3: text = g->caption.empty() ? g->label : g->caption; break;
+    default: text = fallback; break;
+    }
+    return true;
+}
+
+// 构造步过滤判（stepVis3 空 = showStep==INT_MAX 全显）
+static bool stepVis3OK(const std::set<const GeoElement *> &vis, const GeoElement *g)
+{
+    return vis.empty() || vis.count(g) != 0;
+}
+
+// 1.6.8 子批四 SetPointStyle 标记几何（2D/3D 共用；上游
+// EuclidianStyleConstants 0..10）：按样式返回 op 并填顶点，颜色/线宽由
+// 调用方定（3D 遮挡调淡随体）。0 实心点 1 叉× 2 空心圆 3 加号+ 4 实心菱
+// 5 空心菱 6..9 三角（北/南/东/西）10 无描边（本内核同实心点）
+static DrawOp PointMarker(int style, double cx, double cy, double r, double us,
+                          std::vector<float> &pts)
+{
+    pts.clear();
+    switch (style) {
+    case 1:   // 叉 ×
+        pts = { (float)(cx - r), (float)(cy - r), (float)(cx + r), (float)(cy + r),
+                (float)(cx - r), (float)(cy + r), (float)(cx + r), (float)(cy - r) };
+        return DrawOp::MultiSeg;
+    case 2:   // 空心圆
+        pts = { (float)cx, (float)cy, (float)r };
+        return DrawOp::CirclePix;
+    case 3:   // 加号 +
+        pts = { (float)(cx - r), (float)cy, (float)(cx + r), (float)cy,
+                (float)cx, (float)(cy - r), (float)cx, (float)(cy + r) };
+        return DrawOp::MultiSeg;
+    case 4:   // 实心菱
+        pts = { (float)cx, (float)(cy - r), (float)(cx + r), (float)cy,
+                (float)cx, (float)(cy + r), (float)(cx - r), (float)cy };
+        return DrawOp::FillPoly;
+    case 5:   // 空心菱（闭合四段）
+        pts = { (float)cx, (float)(cy - r), (float)(cx + r), (float)cy,
+                (float)(cx + r), (float)cy, (float)cx, (float)(cy + r),
+                (float)cx, (float)(cy + r), (float)(cx - r), (float)cy,
+                (float)(cx - r), (float)cy, (float)cx, (float)(cy - r) };
+        return DrawOp::MultiSeg;
+    case 6:   // 三角朝北
+    case 7:   // 三角朝南
+    case 8:   // 三角朝东
+    case 9: {   // 三角朝西
+        double vx[3] = { 0, 0, 0 }, vy[3] = { 0, 0, 0 };
+        if (style == 6) {
+            vx[0] = cx; vy[0] = cy - r;
+            vx[1] = cx - r; vy[1] = cy + r;
+            vx[2] = cx + r; vy[2] = cy + r;
+        } else if (style == 7) {
+            vx[0] = cx; vy[0] = cy + r;
+            vx[1] = cx - r; vy[1] = cy - r;
+            vx[2] = cx + r; vy[2] = cy - r;
+        } else if (style == 8) {
+            vx[0] = cx + r; vy[0] = cy;
+            vx[1] = cx - r; vy[1] = cy - r;
+            vx[2] = cx - r; vy[2] = cy + r;
+        } else {
+            vx[0] = cx - r; vy[0] = cy;
+            vx[1] = cx + r; vy[1] = cy - r;
+            vx[2] = cx + r; vy[2] = cy + r;
+        }
+        pts = { (float)vx[0], (float)vy[0], (float)vx[1], (float)vy[1],
+                (float)vx[2], (float)vy[2] };
+        return DrawOp::FillPoly;
+    }
+    default:   // 0 实心点 / 10 无描边（本内核同实心点）
+        pts = { (float)cx, (float)cy, (float)r };
+        return DrawOp::FillCircle;
+    }
+}
+
 
 // ---------- N4 .ggb XML 工具 ----------
 
@@ -4478,6 +4565,671 @@ static bool InvertMatrix(std::vector<std::vector<double>> A,
     return true;
 }
 
+// ===================== 1.6.7 线代数数值工具（第一阶段） =====================
+// 矩阵统一 std::vector<std::vector<double>>（行优先）。教学矩阵规模小，采用
+// 数值稳定、易在宿主探针上核验的经典算法；整数矩阵输出做近整数吸附（同
+// Determinant 口径），保证 {{1,2},{3,4}} 这类输入给出整齐结果。复杂特征
+// 值/特征向量当前仅支持实矩阵且特征值为实的情形（数域限制，见各命令注释）。
+typedef std::vector<std::vector<double>> LinMat;
+static bool PolyRootsDK(const std::vector<double> &cIn, std::vector<CxVal> &roots); // 前置声明（定义见后）
+
+static inline double LinSnap(double v)
+{
+    const double r = std::round(v);
+    return std::fabs(v - r) < 1e-9 ? r : v;
+}
+static LinMat LinFromGeo(GeoList *M)
+{
+    LinMat A((size_t)M->mrows, std::vector<double>((size_t)M->mcols));
+    for (int r = 0; r < M->mrows; ++r)
+        for (int c = 0; c < M->mcols; ++c)
+            A[(size_t)r][(size_t)c] = M->values[(size_t)r * M->mcols + c];
+    return A;
+}
+static void LinToGeo(const LinMat &A, GeoList *g)
+{
+    g->isMatrix = true;
+    g->mrows = (int)A.size();
+    g->mcols = A.empty() ? 0 : (int)A[0].size();
+    g->values.clear();
+    g->values.reserve((size_t)g->mrows * g->mcols);
+    for (const auto &row : A)
+        for (double v : row) g->values.push_back(v);
+}
+static bool LinIsSquare(const LinMat &A)
+{
+    const size_t n = A.size();
+    if (n == 0) return false;
+    for (const auto &r : A) if (r.size() != n) return false;
+    return true;
+}
+static bool LinIsSymmetric(const LinMat &A, double tol = 1e-9)
+{
+    if (!LinIsSquare(A)) return false;
+    const size_t n = A.size();
+    for (size_t i = 0; i < n; ++i)
+        for (size_t j = i + 1; j < n; ++j)
+            if (std::fabs(A[i][j] - A[j][i]) > tol * (1.0 + std::fabs(A[i][j]))) return false;
+    return true;
+}
+static LinMat LinMul(const LinMat &A, const LinMat &B)
+{
+    const size_t n = A.size(), m = B.empty() ? 0 : B[0].size(), k = B.size();
+    LinMat C(n, std::vector<double>(m, 0.0));
+    for (size_t i = 0; i < n; ++i)
+        for (size_t j = 0; j < m; ++j) {
+            double s = 0;
+            for (size_t t = 0; t < k; ++t) s += A[i][t] * B[t][j];
+            C[i][j] = s;
+        }
+    return C;
+}
+static LinMat LinIdentity(int n)
+{
+    LinMat I((size_t)n, std::vector<double>(n, 0.0));
+    for (int i = 0; i < n; ++i) I[(size_t)i][(size_t)i] = 1.0;
+    return I;
+}
+
+// 特征多项式系数 c[0..n]（c[k]=x^k 系数，c[n]=1），Faddeev–LeVerrier。
+// 整数矩阵末轮近整数吸附（FL 对整数矩阵各级 trace 为整数）。
+static bool LinCharPolyCoef(const LinMat &A, std::vector<double> &c)
+{
+    if (!LinIsSquare(A)) return false;
+    const int n = (int)A.size();
+    c.assign(n + 1, 0.0);
+    c[n] = 1.0;
+    LinMat B = LinIdentity(n);
+    for (int k = 1; k <= n; ++k) {
+        LinMat Bk = LinMul(A, B);
+        double tr = 0;
+        for (int i = 0; i < n; ++i) tr += Bk[(size_t)i][(size_t)i];
+        c[n - k] = -tr / (double)k;
+        B = Bk;
+        for (int i = 0; i < n; ++i) B[(size_t)i][(size_t)i] += c[n - k];
+    }
+    for (double &v : c) v = LinSnap(v);
+    return true;
+}
+
+// 系数 → GGB 风格多项式串（x^3 - 6x^2 + 11x - 6；系数 1 省略、无 * 号）
+static std::string LinPolySrc(const std::vector<double> &c)
+{
+    std::string s;
+    bool first = true;
+    for (int i = (int)c.size() - 1; i >= 0; --i) {
+        const double a = LinSnap(c[(size_t)i]);
+        if (std::fabs(a) < 1e-12) continue;
+        if (!first) s += (a > 0 ? " + " : " - ");
+        else if (a < 0) s += "-";
+        const double m = std::fabs(a);
+        const bool one = std::fabs(m - 1.0) < 1e-12;
+        if (i == 0) {
+            s += FitNum(m);
+        } else {
+            if (!one) s += FitNum(m);
+            s += "x";
+            if (i > 1) s += "^" + std::to_string(i);
+        }
+        first = false;
+    }
+    if (first) s = "0";
+    return s;
+}
+
+// 零空间基（RREF 取自由列，向量单位化）
+static void LinNullSpace(const LinMat &Ain, std::vector<std::vector<double>> &basis,
+                         double tol = 1e-9)
+{
+    basis.clear();
+    const int n = (int)Ain.size();
+    const int m = n > 0 ? (int)Ain[0].size() : 0;
+    if (m == 0) return;
+    LinMat A = Ain;
+    std::vector<int> pivotOfCol((size_t)m, -1);
+    std::vector<int> pivcol;
+    int row = 0;
+    for (int col = 0; col < m && row < n; ++col) {
+        int piv = row;
+        for (int r = row; r < n; ++r)
+            if (std::fabs(A[(size_t)r][(size_t)col]) > std::fabs(A[(size_t)piv][(size_t)col])) piv = r;
+        if (std::fabs(A[(size_t)piv][(size_t)col]) < tol) continue;
+        std::swap(A[(size_t)piv], A[(size_t)row]);
+        const double d = A[(size_t)row][(size_t)col];
+        for (int cc = col; cc < m; ++cc) A[(size_t)row][(size_t)cc] /= d;
+        for (int r = 0; r < n; ++r) {
+            if (r == row) continue;
+            const double f = A[(size_t)r][(size_t)col];
+            if (f == 0.0) continue;
+            for (int cc = col; cc < m; ++cc) A[(size_t)r][(size_t)cc] -= f * A[(size_t)row][(size_t)cc];
+        }
+        pivotOfCol[(size_t)col] = row;
+        pivcol.push_back(col);
+        ++row;
+    }
+    for (int freec = 0; freec < m; ++freec) {
+        if (pivotOfCol[(size_t)freec] != -1) continue;
+        std::vector<double> v((size_t)m, 0.0);
+        v[(size_t)freec] = 1.0;
+        for (int pc : pivcol) v[(size_t)pc] = -A[(size_t)pivotOfCol[(size_t)pc]][(size_t)freec];
+        double nrm = 0;
+        for (double x : v) nrm += x * x;
+        nrm = std::sqrt(nrm);
+        if (nrm > 0) for (double &x : v) x /= nrm;
+        basis.push_back(v);
+    }
+}
+
+// 解 A x = b（方阵，可能奇异）；不一致返回 false，自由元取 0
+static bool LinSolve(const LinMat &Ain, const std::vector<double> &b, std::vector<double> &x,
+                     double tol = 1e-9)
+{
+    const int n = (int)Ain.size();
+    const int m = n > 0 ? (int)Ain[0].size() : 0;
+    if ((int)b.size() != n) return false;
+    LinMat A((size_t)n, std::vector<double>((size_t)m + 1, 0.0));
+    for (int r = 0; r < n; ++r) {
+        for (int c = 0; c < m; ++c) A[(size_t)r][(size_t)c] = Ain[(size_t)r][(size_t)c];
+        A[(size_t)r][(size_t)m] = b[(size_t)r];
+    }
+    std::vector<int> pivotOfCol((size_t)m, -1);
+    std::vector<int> pivcol;
+    int row = 0;
+    for (int col = 0; col < m && row < n; ++col) {
+        int piv = row;
+        for (int r = row; r < n; ++r)
+            if (std::fabs(A[(size_t)r][(size_t)col]) > std::fabs(A[(size_t)piv][(size_t)col])) piv = r;
+        if (std::fabs(A[(size_t)piv][(size_t)col]) < tol) continue;
+        std::swap(A[(size_t)piv], A[(size_t)row]);
+        const double d = A[(size_t)row][(size_t)col];
+        for (int cc = col; cc <= m; ++cc) A[(size_t)row][(size_t)cc] /= d;
+        for (int r = 0; r < n; ++r) {
+            if (r == row) continue;
+            const double f = A[(size_t)r][(size_t)col];
+            if (f == 0.0) continue;
+            for (int cc = col; cc <= m; ++cc) A[(size_t)r][(size_t)cc] -= f * A[(size_t)row][(size_t)cc];
+        }
+        pivotOfCol[(size_t)col] = row;
+        pivcol.push_back(col);
+        ++row;
+    }
+    for (int r = row; r < n; ++r)
+        if (std::fabs(A[(size_t)r][(size_t)m]) > tol) return false;
+    x.assign((size_t)m, 0.0);
+    for (int pc : pivcol) x[(size_t)pc] = A[(size_t)pivotOfCol[(size_t)pc]][(size_t)m];
+    return true;
+}
+
+// 对称矩阵 Jacobi 特征分解：evals 升序，V 列为特征向量（A = V diag V^T）
+static bool LinJacobiSym(LinMat A, std::vector<double> &evals, LinMat &V)
+{
+    const int n = (int)A.size();
+    V = LinIdentity(n);
+    for (int sweep = 0; sweep < 100; ++sweep) {
+        double off = 0;
+        for (int p = 0; p < n; ++p)
+            for (int q = p + 1; q < n; ++q) off += A[(size_t)p][(size_t)q] * A[(size_t)p][(size_t)q];
+        if (off < 1e-26) break;
+        for (int p = 0; p < n; ++p)
+            for (int q = p + 1; q < n; ++q) {
+                const double apq = A[(size_t)p][(size_t)q];
+                if (std::fabs(apq) < 1e-15) continue;
+                const double theta = (A[(size_t)q][(size_t)q] - A[(size_t)p][(size_t)p]) / (2.0 * apq);
+                const double t = (theta >= 0 ? 1.0 : -1.0) / (std::fabs(theta) + std::sqrt(theta * theta + 1.0));
+                const double cs = 1.0 / std::sqrt(t * t + 1.0), sn = t * cs;
+                for (int k = 0; k < n; ++k) {
+                    const double akp = A[(size_t)k][(size_t)p], akq = A[(size_t)k][(size_t)q];
+                    A[(size_t)k][(size_t)p] = cs * akp - sn * akq;
+                    A[(size_t)k][(size_t)q] = sn * akp + cs * akq;
+                }
+                for (int k = 0; k < n; ++k) {
+                    const double apk = A[(size_t)p][(size_t)k], aqk = A[(size_t)q][(size_t)k];
+                    A[(size_t)p][(size_t)k] = cs * apk - sn * aqk;
+                    A[(size_t)q][(size_t)k] = sn * apk + cs * aqk;
+                }
+                for (int k = 0; k < n; ++k) {
+                    const double vkp = V[(size_t)k][(size_t)p], vkq = V[(size_t)k][(size_t)q];
+                    V[(size_t)k][(size_t)p] = cs * vkp - sn * vkq;
+                    V[(size_t)k][(size_t)q] = sn * vkp + cs * vkq;
+                }
+            }
+    }
+    evals.assign((size_t)n, 0.0);
+    for (int i = 0; i < n; ++i) evals[(size_t)i] = A[(size_t)i][(size_t)i];
+    std::vector<int> idx((size_t)n);
+    for (int i = 0; i < n; ++i) idx[(size_t)i] = i;
+    std::sort(idx.begin(), idx.end(), [&](int a, int b) { return evals[(size_t)a] < evals[(size_t)b]; });
+    std::vector<double> e2((size_t)n);
+    LinMat V2 = LinIdentity(n);
+    for (int j = 0; j < n; ++j) {
+        e2[(size_t)j] = evals[(size_t)idx[(size_t)j]];
+        for (int i = 0; i < n; ++i) V2[(size_t)i][(size_t)j] = V[(size_t)i][(size_t)idx[(size_t)j]];
+    }
+    evals = e2;
+    V = V2;
+    for (double &e : evals) e = LinSnap(e);
+    for (auto &row : V) for (double &x : row) x = LinSnap(x);
+    return true;
+}
+
+// 全部特征值（含复）：对称走 Jacobi，一般走特征多项式 + Durand-Kerner。
+// anyComplex=true 表示存在非实特征值（复特征当前各命令给出明确文案）。
+static bool LinEigenvalues(const LinMat &A, std::vector<double> &reals,
+                           std::vector<CxVal> &all, bool &anyComplex)
+{
+    if (!LinIsSquare(A)) return false;
+    anyComplex = false;
+    all.clear();
+    reals.clear();
+    const int n = (int)A.size();
+    if (LinIsSymmetric(A)) {
+        std::vector<double> ev;
+        LinMat V;
+        LinJacobiSym(A, ev, V);
+        for (double e : ev) { all.push_back(CxVal{ e, 0.0 }); reals.push_back(e); }
+        return true;
+    }
+    std::vector<double> c;
+    if (!LinCharPolyCoef(A, c)) return false;
+    std::vector<CxVal> roots;
+    if (!PolyRootsDK(c, roots)) return false;
+    for (CxVal &r : roots) if (std::fabs(r.im) < 1e-7) r.im = 0.0;
+    for (const CxVal &r : roots) if (std::fabs(r.im) > 1e-7) anyComplex = true;
+    std::sort(roots.begin(), roots.end(), [](const CxVal &a, const CxVal &b) {
+        if (std::fabs(a.re - b.re) > 1e-9) return a.re < b.re;
+        return a.im < b.im;
+    });
+    all = roots;
+    // 实特征值吸附（整数矩阵干净值）
+    for (CxVal &r : roots) {
+        if (r.im == 0.0) { r.re = LinSnap(r.re); reals.push_back(r.re); }
+    }
+    return true;
+}
+
+// 某实特征值的特征向量（零空间首个基向量）；无则 false
+static bool LinEigenvectorFor(const LinMat &A, double lambda, std::vector<double> &v)
+{
+    const int n = (int)A.size();
+    LinMat N = A;
+    for (int i = 0; i < n; ++i) N[(size_t)i][(size_t)i] -= lambda;
+    std::vector<std::vector<double>> basis;
+    LinNullSpace(N, basis);
+    if (basis.empty()) return false;
+    v = basis.front();
+    for (double &x : v) x = LinSnap(x);
+    return true;
+}
+
+// 部分主元 LU：P·A = L·U（P 行置换阵，L 单位下三角，U 上三角）
+static bool LinLU(const LinMat &A, LinMat &P, LinMat &L, LinMat &U)
+{
+    if (!LinIsSquare(A)) return false;
+    const int n = (int)A.size();
+    U = A;
+    L = LinIdentity(n);
+    P = LinIdentity(n);
+    for (int col = 0; col < n; ++col) {
+        int piv = col;
+        for (int r = col + 1; r < n; ++r)
+            if (std::fabs(U[(size_t)r][(size_t)col]) > std::fabs(U[(size_t)piv][(size_t)col])) piv = r;
+        if (std::fabs(U[(size_t)piv][(size_t)col]) < 1e-12) return false; // 奇异（主元为 0）
+        if (piv != col) {
+            std::swap(U[(size_t)piv], U[(size_t)col]);
+            std::swap(P[(size_t)piv], P[(size_t)col]);
+            for (int c = 0; c < col; ++c) std::swap(L[(size_t)piv][(size_t)c], L[(size_t)col][(size_t)c]);
+        }
+        for (int r = col + 1; r < n; ++r) {
+            const double f = U[(size_t)r][(size_t)col] / U[(size_t)col][(size_t)col];
+            L[(size_t)r][(size_t)col] = f;
+            for (int c = col; c < n; ++c) U[(size_t)r][(size_t)c] -= f * U[(size_t)col][(size_t)c];
+        }
+    }
+    for (auto &row : U) for (double &x : row) x = LinSnap(x);
+    for (auto &row : L) for (double &x : row) x = LinSnap(x);
+    return true;
+}
+
+// 满 QR（Householder）：A = Q·R，Q 为 m×m 正交阵，R 为 m×n 上三角
+static bool LinQR(const LinMat &A, LinMat &Q, LinMat &R)
+{
+    const int m = (int)A.size();
+    const int n = m > 0 ? (int)A[0].size() : 0;
+    if (m == 0 || n == 0) return false;
+    R = A;
+    Q = LinIdentity(m);
+    for (int k = 0; k < n && k < m - 1; ++k) {
+        double norm = 0;
+        for (int i = k; i < m; ++i) norm += R[(size_t)i][(size_t)k] * R[(size_t)i][(size_t)k];
+        norm = std::sqrt(norm);
+        if (norm < 1e-15) continue;
+        const double alpha = R[(size_t)k][(size_t)k] >= 0 ? -norm : norm;
+        std::vector<double> v((size_t)m, 0.0);
+        v[(size_t)k] = R[(size_t)k][(size_t)k] - alpha;
+        for (int i = k + 1; i < m; ++i) v[(size_t)i] = R[(size_t)i][(size_t)k];
+        double vnorm2 = 0;
+        for (int i = k; i < m; ++i) vnorm2 += v[(size_t)i] * v[(size_t)i];
+        if (vnorm2 < 1e-30) continue;
+        for (int c = k; c < n; ++c) {
+            double dot = 0;
+            for (int i = k; i < m; ++i) dot += v[(size_t)i] * R[(size_t)i][(size_t)c];
+            const double f = 2.0 * dot / vnorm2;
+            for (int i = k; i < m; ++i) R[(size_t)i][(size_t)c] -= f * v[(size_t)i];
+        }
+        for (int r = 0; r < m; ++r) {
+            double dot = 0;
+            for (int i = k; i < m; ++i) dot += Q[(size_t)r][(size_t)i] * v[(size_t)i];
+            const double f = 2.0 * dot / vnorm2;
+            for (int i = k; i < m; ++i) Q[(size_t)r][(size_t)i] -= f * v[(size_t)i];
+        }
+    }
+    for (auto &row : R) for (double &x : row) x = LinSnap(x);
+    for (auto &row : Q) for (double &x : row) x = LinSnap(x);
+    return true;
+}
+
+// 高矩阵（rows>=cols）单边 Jacobi SVD 核：A = Uthin·diag(σ)·V^T，
+// 输出全 U（rows×rows，前 cols 列来自 A，其余正交补），S 为 rows×cols 对角，
+// V 为 cols×cols。σ 降序。
+static void LinSVDTall(const LinMat &A, LinMat &U, LinMat &S, LinMat &V)
+{
+    const int M = (int)A.size();
+    const int N = M > 0 ? (int)A[0].size() : 0;
+    LinMat W = A;                 // M×N 就地正交化列
+    LinMat Vv = LinIdentity(N);   // V
+    for (int sweep = 0; sweep < 100; ++sweep) {
+        double off = 0;
+        for (int p = 0; p < N; ++p)
+            for (int q = p + 1; q < N; ++q) {
+                double alpha = 0, beta = 0, gamma = 0;
+                for (int i = 0; i < M; ++i) {
+                    alpha += W[(size_t)i][(size_t)p] * W[(size_t)i][(size_t)p];
+                    beta += W[(size_t)i][(size_t)q] * W[(size_t)i][(size_t)q];
+                    gamma += W[(size_t)i][(size_t)p] * W[(size_t)i][(size_t)q];
+                }
+                off += gamma * gamma;
+                if (std::fabs(gamma) < 1e-15 * std::sqrt(alpha * beta + 1e-300)) continue;
+                const double zeta = (beta - alpha) / (2.0 * gamma);
+                const double t = (zeta >= 0 ? 1.0 : -1.0) / (std::fabs(zeta) + std::sqrt(1.0 + zeta * zeta));
+                const double cs = 1.0 / std::sqrt(1.0 + t * t), sn = cs * t;
+                for (int i = 0; i < M; ++i) {
+                    const double wp = W[(size_t)i][(size_t)p], wq = W[(size_t)i][(size_t)q];
+                    W[(size_t)i][(size_t)p] = cs * wp - sn * wq;
+                    W[(size_t)i][(size_t)q] = sn * wp + cs * wq;
+                }
+                for (int i = 0; i < N; ++i) {
+                    const double vp = Vv[(size_t)i][(size_t)p], vq = Vv[(size_t)i][(size_t)q];
+                    Vv[(size_t)i][(size_t)p] = cs * vp - sn * vq;
+                    Vv[(size_t)i][(size_t)q] = sn * vp + cs * vq;
+                }
+            }
+        if (off < 1e-26) break;
+    }
+    // σ = 列范数；降序重排
+    std::vector<double> sig((size_t)N, 0.0);
+    for (int j = 0; j < N; ++j) {
+        double s2 = 0;
+        for (int i = 0; i < M; ++i) s2 += W[(size_t)i][(size_t)j] * W[(size_t)i][(size_t)j];
+        sig[(size_t)j] = std::sqrt(s2);
+    }
+    std::vector<int> idx((size_t)N);
+    for (int j = 0; j < N; ++j) idx[(size_t)j] = j;
+    std::sort(idx.begin(), idx.end(), [&](int a, int b) { return sig[(size_t)a] > sig[(size_t)b]; });
+    // U 前 N 列（A 列方向），S 对角
+    U = LinMat((size_t)M, std::vector<double>(M, 0.0));
+    S = LinMat((size_t)M, std::vector<double>(N, 0.0));
+    V = LinMat((size_t)N, std::vector<double>(N, 0.0));
+    for (int jj = 0; jj < N; ++jj) {
+        const int j = idx[(size_t)jj];
+        const double s = sig[(size_t)j];
+        S[(size_t)jj][(size_t)jj] = LinSnap(s);
+        for (int i = 0; i < M; ++i)
+            U[(size_t)i][(size_t)jj] = s > 1e-14 ? W[(size_t)i][(size_t)j] / s : 0.0;
+        for (int i = 0; i < N; ++i) V[(size_t)i][(size_t)jj] = Vv[(size_t)i][(size_t)j];
+    }
+    // 补全 U 的 N..M-1 列：对标准基 Gram–Schmidt，去掉已用方向
+    for (int col = N; col < M; ++col) {
+        std::vector<double> cand((size_t)M, 0.0);
+        int pick = -1;
+        for (int e = 0; e < M && pick < 0; ++e) {
+            std::vector<double> basisv((size_t)M, 0.0);
+            basisv[(size_t)e] = 1.0;
+            for (int pass = 0; pass < 2; ++pass) {
+                for (int prev = 0; prev < col; ++prev) {
+                    double dot = 0;
+                    for (int i = 0; i < M; ++i) dot += basisv[(size_t)i] * U[(size_t)i][(size_t)prev];
+                    for (int i = 0; i < M; ++i) basisv[(size_t)i] -= dot * U[(size_t)i][(size_t)prev];
+                }
+            }
+            double nrm = 0;
+            for (double x : basisv) nrm += x * x;
+            if (nrm > 1e-8) { cand = basisv; pick = e; }
+        }
+        double nrm = 0;
+        for (double x : cand) nrm += x * x;
+        nrm = std::sqrt(nrm);
+        if (nrm < 1e-12) nrm = 1.0;
+        for (int i = 0; i < M; ++i) U[(size_t)i][(size_t)col] = cand[(size_t)i] / nrm;
+    }
+    for (auto &row : U) for (double &x : row) x = LinSnap(x);
+    for (auto &row : V) for (double &x : row) x = LinSnap(x);
+}
+
+// 一般 m×n SVD：A = U(m×m)·S(m×n)·V(n×n)；行列不等时转置复用 LinSVDTall
+static bool LinSVD(const LinMat &A, LinMat &U, LinMat &S, LinMat &V)
+{
+    const int m = (int)A.size();
+    const int n = m > 0 ? (int)A[0].size() : 0;
+    if (m == 0 || n == 0) return false;
+    if (m >= n) {
+        LinSVDTall(A, U, S, V);
+        return true;
+    }
+    // m<n：对 A^T（n×m）做高矩阵分解，再转置回
+    LinMat At((size_t)n, std::vector<double>((size_t)m, 0.0));
+    for (int i = 0; i < m; ++i)
+        for (int j = 0; j < n; ++j) At[(size_t)j][(size_t)i] = A[(size_t)i][(size_t)j];
+    LinMat Ut, St, Vt;
+    LinSVDTall(At, Ut, St, Vt);   // At = Ut·St·Vt^T，Ut n×n，St n×m，Vt m×m
+    // A = At^T = Vt·St^T·Ut^T ⇒ U=Vt(m×m)，S=St^T(m×n)，V=Ut(n×n)
+    U = Vt;
+    V = Ut;
+    S.assign((size_t)m, std::vector<double>((size_t)n, 0.0));
+    for (int i = 0; i < m && i < n; ++i) S[(size_t)i][(size_t)i] = St[(size_t)i][(size_t)i];
+    return true;
+}
+
+// 最小多项式：Krylov 求最小零化子（对若干候选向量取最小次数并全基验证）。
+// 返回系数 c[0..d]（c[d]=1，c[k]=x^k 系数）。
+static bool LinMinPoly(const LinMat &A, std::vector<double> &c)
+{
+    if (!LinIsSquare(A)) return false;
+    const int n = (int)A.size();
+    auto annihilates = [&](const std::vector<double> &coef) -> bool {
+        const int d = (int)coef.size() - 1;
+        // p(A) = sum coef[k] A^k，验证所有标准基
+        std::vector<LinMat> Pw((size_t)d + 1);
+        Pw[0] = LinIdentity(n);
+        for (int k = 1; k <= d; ++k) Pw[(size_t)k] = LinMul(Pw[(size_t)k - 1], A);
+        for (int e = 0; e < n; ++e) {
+            for (int i = 0; i < n; ++i) {
+                double s = 0;
+                for (int k = 0; k <= d; ++k) s += coef[(size_t)k] * Pw[(size_t)k][(size_t)i][(size_t)e];
+                if (std::fabs(s) > 1e-7 * (1.0 + std::fabs(coef[(size_t)d]))) return false;
+            }
+        }
+        return true;
+    };
+    auto krylovMin = [&](const std::vector<double> &v0, std::vector<double> &coef) -> bool {
+        // 序列 v, Av, ..., 找最小 k 使 A^k v ∈ span(v..A^{k-1}v)
+        std::vector<std::vector<double>> vs;
+        std::vector<double> cur = v0;
+        for (int k = 1; k <= n; ++k) {
+            vs.push_back(cur);
+            std::vector<double> nxt((size_t)n, 0.0);
+            for (int i = 0; i < n; ++i) { double s = 0; for (int j = 0; j < n; ++j) s += A[(size_t)i][(size_t)j] * cur[(size_t)j]; nxt[(size_t)i] = s; }
+            cur = nxt;
+            // 试解 A^k v = sum_{i<k} c_i A^i v
+            LinMat M((size_t)n, std::vector<double>((size_t)k, 0.0));
+            for (int i = 0; i < n; ++i)
+                for (int j = 0; j < k; ++j) M[(size_t)i][(size_t)j] = vs[(size_t)j][(size_t)i];
+            std::vector<double> sol;
+            if (LinSolve(M, cur, sol, 1e-7)) {
+                // 验证残差
+                double res = 0;
+                for (int i = 0; i < n; ++i) {
+                    double s = cur[(size_t)i];
+                    for (int j = 0; j < k; ++j) s -= sol[(size_t)j] * vs[(size_t)j][(size_t)i];
+                    res += s * s;
+                }
+                if (std::sqrt(res) < 1e-6 * (1.0 + std::fabs(cur.empty() ? 0 : cur[0]))) {
+                    // 最小多项式首一，低次在前：x^k - sum c_i x^i
+                    coef.assign((size_t)k + 1, 0.0);
+                    for (int j = 0; j < k; ++j) coef[(size_t)j] = -sol[(size_t)j];
+                    coef[(size_t)k] = 1.0;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    // 候选向量：全 1、各标准基、少量伪随机组合，取首个能全基验证的最低次
+    std::vector<std::vector<double>> cands;
+    cands.push_back(std::vector<double>((size_t)n, 1.0));
+    for (int e = 0; e < n && e < 4; ++e) {
+        std::vector<double> v((size_t)n, 0.0); v[(size_t)e] = 1.0; cands.push_back(v);
+    }
+    {
+        std::vector<double> v((size_t)n);
+        unsigned seed = 12345u;
+        for (int i = 0; i < n; ++i) { seed = seed * 1103515245u + 12345u; v[(size_t)i] = (double)((seed >> 16) % 7) - 3.0; }
+        cands.push_back(v);
+    }
+    std::vector<double> best;
+    for (auto &v0 : cands) {
+        std::vector<double> coef;
+        if (krylovMin(v0, coef) && annihilates(coef)) {
+            if (best.empty() || coef.size() < best.size()) best = coef;
+            if (best.size() == (size_t)n + 1) break; // 已到特征多项式次数
+        }
+    }
+    if (best.empty()) {
+        // 兜底：特征多项式
+        std::vector<double> cp;
+        if (!LinCharPolyCoef(A, cp)) return false;
+        best = cp;
+    }
+    for (double &v : best) v = LinSnap(v);
+    c = best;
+    return true;
+}
+
+// 特征向量矩阵（列为特征向量，与升序特征值对应）。对称矩阵走 Jacobi 正交基；
+// 一般矩阵按特征值分组取零空间基，维数不足（不可对角化）时 ok=false。
+static bool LinEigenvectors(const LinMat &A, LinMat &V, bool &ok)
+{
+    ok = false;
+    if (!LinIsSquare(A)) return false;
+    const int n = (int)A.size();
+    std::vector<double> reals;
+    std::vector<CxVal> all;
+    bool cx = false;
+    if (!LinEigenvalues(A, reals, all, cx)) return false;
+    if (cx) return false; // 含复特征值：调用方给文案
+    if (LinIsSymmetric(A)) {
+        std::vector<double> ev;
+        LinMat Vs;
+        LinJacobiSym(A, ev, Vs);
+        V = Vs;
+        ok = true;
+        return true;
+    }
+    std::vector<std::pair<double, int>> groups;
+    for (double v : reals) {
+        bool merged = false;
+        for (auto &g : groups)
+            if (std::fabs(g.first - v) < 1e-6) { g.second++; merged = true; break; }
+        if (!merged) groups.push_back({ v, 1 });
+    }
+    V = LinMat((size_t)n, std::vector<double>(n, 0.0));
+    int col = 0;
+    bool full = true;
+    for (auto &g : groups) {
+        LinMat N = A;
+        for (int i = 0; i < n; ++i) N[(size_t)i][(size_t)i] -= g.first;
+        std::vector<std::vector<double>> basis;
+        LinNullSpace(N, basis);
+        if ((int)basis.size() < g.second) full = false;
+        for (int j = 0; j < (int)basis.size() && col < n; ++j) {
+            for (int i = 0; i < n; ++i) V[(size_t)i][(size_t)col] = LinSnap(basis[(size_t)j][(size_t)i]);
+            ++col;
+        }
+    }
+    ok = full && (col == n);
+    return true;
+}
+
+// Jordan 分解：A = P·J·P^{-1}，P 列为（广义）特征向量、J 为 Jordan 标准形。
+// 泛函重根链式补足广义特征向量，J 由 P^{-1}AP 现算（数值吸附）。含复特征
+// 或无法补足时返回 false（调用方给文案）。
+static bool LinJordan(const LinMat &A, LinMat &P, LinMat &J)
+{
+    if (!LinIsSquare(A)) return false;
+    const int n = (int)A.size();
+    std::vector<double> reals;
+    std::vector<CxVal> all;
+    bool cx = false;
+    if (!LinEigenvalues(A, reals, all, cx)) return false;
+    if (cx) return false;
+    std::vector<std::pair<double, int>> groups;
+    for (double v : reals) {
+        bool merged = false;
+        for (auto &g : groups)
+            if (std::fabs(g.first - v) < 1e-6) { g.second++; merged = true; break; }
+        if (!merged) groups.push_back({ v, 1 });
+    }
+    P = LinMat((size_t)n, std::vector<double>(n, 0.0));
+    int col = 0;
+    for (auto &g : groups) {
+        const double lam = g.first;
+        const int mult = g.second;
+        LinMat N = A;
+        for (int i = 0; i < n; ++i) N[(size_t)i][(size_t)i] -= lam;
+        std::vector<std::vector<double>> eig;
+        LinNullSpace(N, eig);
+        const int gdim = (int)eig.size();
+        if (gdim == 0) return false;
+        std::vector<std::vector<std::vector<double>>> chains;
+        for (auto &e : eig) chains.push_back({ e });
+        int total = gdim;
+        int ci = 0;
+        while (total < mult) {
+            auto &ch = chains[(size_t)(ci % (int)chains.size())];
+            const std::vector<double> top = ch.back();
+            std::vector<double> sol;
+            if (!LinSolve(N, top, sol)) break;
+            for (double &x : sol) x = LinSnap(x);
+            ch.push_back(sol);
+            ++total;
+            ++ci;
+        }
+        if (total < mult) return false;
+        for (auto &ch : chains)
+            for (auto &v : ch) {
+                if (col >= n) break;
+                for (int i = 0; i < n; ++i) P[(size_t)i][(size_t)col] = v[(size_t)i];
+                ++col;
+            }
+    }
+    if (col != n) return false;
+    LinMat Pinv;
+    if (!InvertMatrix(P, Pinv)) return false;
+    J = LinMul(LinMul(Pinv, A), P);
+    for (auto &row : P) for (double &x : row) x = LinSnap(x);
+    for (auto &row : J) for (double &x : row) x = LinSnap(x);
+    return true;
+}
+
 // ---------- 149包 复数二期下：实系数多项式复根（原生 Durand-Kerner） ----------
 // 系数提取：采样 f(0..d) 解 Vandermonde（部分主元高斯），未采样实点
 // d+1..d+6 相对 1e-6 复核，取最小拟合次数（d≤8，次数更高条件数恶化）。
@@ -6061,6 +6813,11 @@ bool Kernel::macroReplay(const MacroDef &m, const std::vector<std::string> &args
     return true;
 }
 
+// 依赖闭包前置声明（定义见 updateLocus 前）：扫掠逐采样只重算 P/直线的依赖链
+static void collectInputClosure(GeoElement *e,
+                                std::vector<GeoElement *> &order,
+                                std::set<GeoElement *> &seen);
+
 bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
                         const std::string &name, std::unique_ptr<GeoElement> &made)
 {
@@ -6388,6 +7145,726 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         out.tree = e;
         return std::isfinite(out.evalNow());
     };
+
+    // ============ 1.6.8 脚本/视图控制族 · 子批一~三 ============
+    // 视图控制（ShowAxes/ShowGrid/ZoomIn/ZoomOut/CenterView/SetAxesRatio）+
+    // 对象属性 Set*（值/坐标/颜色/可见/线宽/点径/层/填充/轨迹/种子）+
+    // 对象操作（Delete/Rename/Name/ConstructionStep/UpdateConstruction/GetTime）。
+    // 多为「无产物」状态修改（返回 true 且 lastError 空即算成功，inputImpl
+    // 在 made 为空时据此判定）；Name/ConstructionStep/GetTime 有产物。
+    auto boolArg = [&](const std::string &s, bool &out) -> bool {
+        const std::string t = ToLower(Trim(s));
+        if (t == "true" || t == "1") { out = true; return true; }
+        if (t == "false" || t == "0") { out = false; return true; }
+        double v = 0;
+        if (numArg(s, v)) { out = v != 0.0; return true; }
+        return false;
+    };
+    auto unquote = [](std::string s) -> std::string {
+        s = Trim(s);
+        if (s.size() >= 2 && s.front() == '"' && s.back() == '"')
+            s = s.substr(1, s.size() - 2);
+        return s;
+    };
+    auto clamp01 = [](double v) -> double { return v < 0 ? 0 : (v > 1 ? 1 : v); };
+    auto namedColor = [](const std::string &nm, GeoColor &c) -> bool {
+        struct E { const char *n; int r, g, b; };
+        static const E T[] = {
+            { "black", 0, 0, 0 }, { "white", 255, 255, 255 },
+            { "red", 255, 0, 0 }, { "green", 0, 255, 0 },
+            { "blue", 0, 0, 255 }, { "yellow", 255, 255, 0 },
+            { "orange", 255, 165, 0 }, { "purple", 128, 0, 128 },
+            { "gray", 128, 128, 128 }, { "grey", 128, 128, 128 },
+            { "magenta", 255, 0, 255 }, { "cyan", 0, 255, 255 },
+            { "brown", 165, 42, 42 }, { "pink", 255, 192, 203 },
+            { "lime", 0, 255, 0 }, { "navy", 0, 0, 128 },
+            { "teal", 0, 128, 128 }, { "olive", 128, 128, 0 },
+            { "maroon", 128, 0, 0 }, { "silver", 192, 192, 192 },
+        };
+        for (const E &e : T) {
+            if (nm == e.n) { c = GeoColor{ e.r, e.g, e.b }; return true; }
+        }
+        return false;
+    };
+    // ---- 视图控制 ----
+    if (cmdLower == "showaxes" && a.size() == 1) {
+        bool b = false;
+        if (!boolArg(a[0], b)) { lastError = "ShowAxes 需要布尔值"; made = nullptr; return true; }
+        showAxes = b;
+        return true;
+    }
+    if (cmdLower == "showgrid" && a.size() == 1) {
+        bool b = false;
+        if (!boolArg(a[0], b)) { lastError = "ShowGrid 需要布尔值"; made = nullptr; return true; }
+        showGrid = b;
+        return true;
+    }
+    if ((cmdLower == "zoomin" || cmdLower == "zoomout")) {
+        double f = 1.25;
+        if (a.size() == 1 && !numArg(a[0], f)) {
+            lastError = "缩放因子须为数值"; made = nullptr; return true;
+        }
+        if (a.size() > 1) { lastError = "ZoomIn/ZoomOut 至多一个缩放因子"; made = nullptr; return true; }
+        if (!(f > 0)) { lastError = "缩放因子须为正数"; made = nullptr; return true; }
+        // 1.6.8 子批四 SetActiveView=2 时视图命令路由 3D
+        if (activeView == 2) {
+            view3d.zoomBy(cmdLower == "zoomin" ? f : 1.0 / f);
+            return true;
+        }
+        view.zoomAt(view.width / 2.0, view.height / 2.0,
+                    cmdLower == "zoomin" ? f : 1.0 / f);
+        return true;
+    }
+    if (cmdLower == "centerview" && (a.size() == 1 || a.size() == 2)) {
+        if (activeView == 2) {
+            lastError = "3D 视图暂不支持 CenterView"; made = nullptr; return true;
+        }
+        double x = 0, y = 0;
+        if (a.size() == 2) {
+            if (!numArg(a[0], x) || !numArg(a[1], y)) {
+                lastError = "CenterView 需要（x, y）"; made = nullptr; return true;
+            }
+        } else {
+            CmdPt cp;
+            if (!cmdPointArg(a[0], cp)) {
+                lastError = "CenterView 需要点或（x,y）"; made = nullptr; return true;
+            }
+            x = cp.x; y = cp.y;
+        }
+        view.xZero = view.width / 2.0 - x * view.xscale;
+        view.yZero = view.height / 2.0 + y * view.yscale;
+        return true;
+    }
+    if (cmdLower == "setaxesratio" && (a.size() == 1 || a.size() == 2)) {
+        if (activeView == 2) {
+            lastError = "3D 视图暂不支持 SetAxesRatio"; made = nullptr; return true;
+        }
+        double rx = 1, ry = 1;
+        if (a.size() == 1) {
+            if (!numArg(a[0], ry)) { lastError = "SetAxesRatio 需要数值"; made = nullptr; return true; }
+        } else {
+            if (!numArg(a[0], rx) || !numArg(a[1], ry)) {
+                lastError = "SetAxesRatio 需要（x, y）"; made = nullptr; return true;
+            }
+        }
+        if (!(rx > 0) || !(ry > 0)) { lastError = "轴比须为正数"; made = nullptr; return true; }
+        // GGB 口径：设 y 单位与 x 单位之比（yscale/xscale）= ry/rx，保持 xscale
+        view.yscale = view.xscale * (ry / rx);
+        return true;
+    }
+    // ---- 对象属性 Set* ----
+    if (cmdLower == "setvalue" && a.size() == 2) {
+        GeoElement *g = lookup(a[0]);
+        if (!g) { lastError = "未找到对象 " + a[0]; made = nullptr; return true; }
+        double v = 0;
+        if (!numArg(a[1], v)) { lastError = "SetValue 需要数值"; made = nullptr; return true; }
+        if (g->type() != GeoType::Numeric) {
+            lastError = "SetValue 仅支持自由数值对象"; made = nullptr; return true;
+        }
+        GeoNumeric *n = static_cast<GeoNumeric *>(g);
+        if (!n->isFree) { lastError = "仅自由数值可直接赋值"; made = nullptr; return true; }
+        if (n->isSlider) setSliderValue(n, v);
+        else { n->value = v; recomputeAll(); }
+        return true;
+    }
+    if (cmdLower == "setcoords" && (a.size() == 3 || a.size() == 4)) {
+        GeoPoint *p = lookupPoint(a[0]);
+        if (!p) { lastError = "SetCoords 需要点对象 " + a[0]; made = nullptr; return true; }
+        if (!p->isFree || p->path) { lastError = "仅自由点可改坐标"; made = nullptr; return true; }
+        double x = 0, y = 0, z = 0;
+        if (!numArg(a[1], x) || !numArg(a[2], y)) {
+            lastError = "SetCoords 需要数值坐标"; made = nullptr; return true;
+        }
+        if (a.size() == 4) {
+            if (!numArg(a[3], z)) { lastError = "SetCoords 需要数值 z"; made = nullptr; return true; }
+            p->is3D = true;
+        }
+        p->x = x; p->y = y; p->z = z;
+        recomputeAll();
+        return true;
+    }
+    if (cmdLower == "setcolor" && a.size() >= 2) {
+        GeoElement *g = lookup(a[0]);
+        if (!g) { lastError = "未找到对象 " + a[0]; made = nullptr; return true; }
+        GeoColor col;
+        bool okCol = false;
+        if (a.size() >= 4) {
+            double r = 0, gg = 0, bb = 0;
+            if (numArg(a[1], r) && numArg(a[2], gg) && numArg(a[3], bb)) {
+                // 0..1 分量（GGB 口径）→ 0..255；>1 视为已按 0..255 给出
+                auto ch = [&](double v) {
+                    double t = v > 1.0 ? v : v * 255.0;
+                    return (int)std::lround(t < 0 ? 0 : (t > 255 ? 255 : t));
+                };
+                col = GeoColor{ ch(r), ch(gg), ch(bb) };
+                okCol = true;
+            }
+        } else {
+            std::string s = unquote(a[1]);
+            if (!s.empty() && s[0] == '#') {
+                auto hv = [](char c) -> int {
+                    if (c >= '0' && c <= '9') return c - '0';
+                    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                    return -1;
+                };
+                if (s.size() >= 7) {
+                    int r = hv(s[1]) * 16 + hv(s[2]);
+                    int gg = hv(s[3]) * 16 + hv(s[4]);
+                    int bb = hv(s[5]) * 16 + hv(s[6]);
+                    if (r >= 0 && gg >= 0 && bb >= 0) { col = GeoColor{ r, gg, bb }; okCol = true; }
+                }
+            } else if (s.find(',') != std::string::npos) {
+                std::vector<double> parts;
+                size_t st = 0;
+                while (st <= s.size()) {
+                    size_t cm = s.find(',', st);
+                    std::string tok = Trim(s.substr(st, cm == std::string::npos ? std::string::npos : cm - st));
+                    double v = 0;
+                    if (!numArg(tok, v)) { parts.clear(); break; }
+                    parts.push_back(v);
+                    if (cm == std::string::npos) break;
+                    st = cm + 1;
+                }
+                if (parts.size() == 3) {
+                    auto ch = [&](double v) {
+                        double t = v > 1.0 ? v : v * 255.0;
+                        return (int)std::lround(t < 0 ? 0 : (t > 255 ? 255 : t));
+                    };
+                    col = GeoColor{ ch(parts[0]), ch(parts[1]), ch(parts[2]) };
+                    okCol = true;
+                }
+            } else if (namedColor(ToLower(s), col)) {
+                okCol = true;
+            }
+        }
+        if (!okCol) { lastError = "无法识别颜色（命名色 / #RRGGBB / r,g,b）"; made = nullptr; return true; }
+        g->color = col;
+        return true;
+    }
+    if (cmdLower == "setvisibleinview" && (a.size() == 2 || a.size() == 3)) {
+        GeoElement *g = lookup(a[0]);
+        if (!g) { lastError = "未找到对象 " + a[0]; made = nullptr; return true; }
+        bool b = false;
+        // 3 参：SetVisibleInView(obj, view, bool)；2 参：SetVisibleInView(obj, bool)
+        if (!boolArg(a.back(), b)) { lastError = "SetVisibleInView 需要布尔值"; made = nullptr; return true; }
+        g->visible = b;
+        return true;
+    }
+    if (cmdLower == "setlinethickness" && a.size() == 2) {
+        GeoElement *g = lookup(a[0]);
+        if (!g) { lastError = "未找到对象 " + a[0]; made = nullptr; return true; }
+        double v = 0;
+        if (!numArg(a[1], v)) { lastError = "SetLineThickness 需要数值"; made = nullptr; return true; }
+        int t = (int)std::lround(v);
+        if (t < 1) t = 1;
+        if (t > 13) t = 13;
+        g->lineThickness = t;
+        return true;
+    }
+    if (cmdLower == "setpointsize" && a.size() == 2) {
+        GeoPoint *p = lookupPoint(a[0]);
+        if (!p) { lastError = "SetPointSize 需要点对象 " + a[0]; made = nullptr; return true; }
+        double v = 0;
+        if (!numArg(a[1], v)) { lastError = "SetPointSize 需要数值"; made = nullptr; return true; }
+        int t = (int)std::lround(v);
+        if (t < 1) t = 1;
+        if (t > 9) t = 9;
+        p->pointSize = t;
+        return true;
+    }
+    if (cmdLower == "setlayer" && a.size() == 2) {
+        GeoElement *g = lookup(a[0]);
+        if (!g) { lastError = "未找到对象 " + a[0]; made = nullptr; return true; }
+        double v = 0;
+        if (!numArg(a[1], v)) { lastError = "SetLayer 需要数值"; made = nullptr; return true; }
+        int t = (int)std::lround(v);
+        if (t < -99) t = -99;
+        if (t > 99) t = 99;
+        g->layer = t;
+        return true;
+    }
+    if (cmdLower == "setfilling" && a.size() == 2) {
+        double v = 0;
+        if (!numArg(a[1], v)) { lastError = "SetFilling 需要数值（0..1 或 0..100%）"; made = nullptr; return true; }
+        double alpha = v > 1.0 ? v / 100.0 : v;   // >1 视为百分比
+        alpha = clamp01(alpha);
+        // 复用 setProp fill 口径（按对象类型落到 fillAlpha；无填充对象明确报错）
+        const bool okF = setProp(a[0], "fill", std::to_string(alpha));
+        made = nullptr;
+        (void)okF;
+        return true;
+    }
+    if (cmdLower == "settrace" && a.size() == 2) {
+        GeoPoint *p = lookupPoint(a[0]);
+        if (!p) { lastError = "SetTrace 需要点对象 " + a[0]; made = nullptr; return true; }
+        bool b = false;
+        if (!boolArg(a[1], b)) { lastError = "SetTrace 需要布尔值"; made = nullptr; return true; }
+        p->trace = b;
+        if (!b) p->traceBuf.clear();
+        return true;
+    }
+    if (cmdLower == "setseed" && a.size() == 1) {
+        double v = 0;
+        if (!numArg(a[0], v)) { lastError = "SetSeed 需要整数种子"; made = nullptr; return true; }
+        rng_.seed((std::mt19937::result_type)(long long)v);
+        return true;
+    }
+    // ---- 对象操作 ----
+    if (cmdLower == "delete" && a.size() == 1) {
+        if (!lookup(a[0])) { lastError = "未找到对象 " + a[0]; made = nullptr; return true; }
+        if (!deleteByLabel(a[0])) {
+            if (lastError.empty()) lastError = "删除失败";
+            made = nullptr;
+            return true;
+        }
+        return true;
+    }
+    if (cmdLower == "rename" && a.size() == 2) {
+        if (!lookup(a[0])) { lastError = "未找到对象 " + a[0]; made = nullptr; return true; }
+        const std::string err = rename(a[0], unquote(a[1]));
+        if (!err.empty()) { lastError = err; made = nullptr; return true; }
+        return true;
+    }
+    if (cmdLower == "name" && a.size() == 1) {
+        GeoElement *g = lookup(a[0]);
+        if (!g) { lastError = "未找到对象 " + a[0]; made = nullptr; return true; }
+        auto tx = std::make_unique<GeoText>();
+        tx->text = g->label;
+        tx->cmdName = "Name";
+        tx->cmdArgs = a;
+        tx->update();
+        made = std::move(tx);
+        return true;
+    }
+    if (cmdLower == "constructionstep" && a.size() == 1) {
+        GeoElement *g = lookup(a[0]);
+        if (!g) { lastError = "未找到对象 " + a[0]; made = nullptr; return true; }
+        int idx = 0;
+        for (size_t i = 0; i < geos_.size(); ++i) {
+            if (geos_[i].get() == g) { idx = (int)i; break; }
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        n->value = (double)(idx + 1);   // GGB 构造步 1 起
+        n->cmdName = "ConstructionStep";
+        n->cmdArgs = a;
+        made = std::move(n);
+        return true;
+    }
+    if (cmdLower == "updateconstruction") {
+        recomputeAll();
+        return true;
+    }
+    if (cmdLower == "gettime" && a.empty()) {
+        std::time_t tt = std::time(nullptr);
+        std::tm lt{};
+#ifdef _WIN32
+        localtime_s(&lt, &tt);
+#else
+        localtime_r(&tt, &lt);
+#endif
+        char buf[64] = { 0 };
+        std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &lt);
+        auto tx = std::make_unique<GeoText>();
+        tx->text = buf;
+        tx->cmdName = "GetTime";
+        made = std::move(tx);
+        return true;
+    }
+    // ---- 1.6.8 子批三补：CopyFreeObject / SelectObjects / SelectedIndex / SetViewDirection ----
+    if (cmdLower == "copyfreeobject" && a.size() == 1) {
+        GeoElement *g = lookup(a[0]);
+        if (!g) { lastError = "未找到对象 " + a[0]; made = nullptr; return true; }
+        if (g->type() == GeoType::Point) {
+            GeoPoint *sp = static_cast<GeoPoint *>(g);
+            auto np = std::make_unique<GeoPoint>();
+            np->x = sp->x; np->y = sp->y; np->z = sp->z; np->is3D = sp->is3D;
+            np->isFree = true;
+            np->pointSize = sp->pointSize;
+            np->isComplex = sp->isComplex;
+            np->color = sp->color;
+            np->cmdName = "CopyFreeObject";
+            np->cmdArgs = a;
+            made = std::move(np);
+            return true;
+        }
+        if (g->type() == GeoType::Numeric || g->type() == GeoType::Boolean) {
+            GeoNumeric *sn = static_cast<GeoNumeric *>(g);
+            auto nn = std::make_unique<GeoNumeric>();
+            nn->value = sn->value;
+            nn->isFree = true;
+            nn->color = sn->color;
+            nn->cmdName = "CopyFreeObject";
+            nn->cmdArgs = a;
+            made = std::move(nn);
+            return true;
+        }
+        if (g->type() == GeoType::Text) {
+            GeoText *st = static_cast<GeoText *>(g);
+            auto nt = std::make_unique<GeoText>();
+            nt->text = st->text;
+            nt->x = st->x; nt->y = st->y;
+            nt->isLaTeX = st->isLaTeX;
+            nt->color = st->color;
+            nt->cmdName = "CopyFreeObject";
+            nt->cmdArgs = a;
+            made = std::move(nt);
+            return true;
+        }
+        lastError = "CopyFreeObject 暂支持 点/数值/文本 对象";
+        made = nullptr;
+        return true;
+    }
+    if (cmdLower == "selectobjects" && a.size() >= 1) {
+        for (auto &g : geos_) g->selected = false;
+        for (const std::string &s : a) {
+            GeoElement *g = lookup(s);
+            if (!g) { lastError = "未找到对象 " + s; made = nullptr; return true; }
+            g->selected = true;
+        }
+        return true;
+    }
+    if (cmdLower == "selectedindex" && a.empty()) {
+        int idx = 0;
+        for (size_t i = 0; i < geos_.size(); ++i) {
+            if (geos_[i]->selected) { idx = (int)i + 1; break; }
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        n->value = (double)idx;
+        n->cmdName = "SelectedIndex";
+        made = std::move(n);
+        return true;
+    }
+    if (cmdLower == "setviewdirection") {
+        double vx = 0, vy = 0, vz = 0;
+        bool ok = false;
+        if (a.size() == 3) {
+            ok = numArg(a[0], vx) && numArg(a[1], vy) && numArg(a[2], vz);
+        } else if (a.size() == 1) {
+            if (GeoVector *vv = dynamic_cast<GeoVector *>(lookup(a[0]))) {
+                vx = vv->ex2() - vv->ex1();
+                vy = vv->ey2() - vv->ey1();
+                vz = vv->ez2() - vv->ez1();
+                ok = true;
+            } else {
+                CmdPt cp;
+                if (cmdPointArg(a[0], cp)) { vx = cp.x; vy = cp.y; vz = cp.z; ok = true; }
+            }
+        }
+        if (!ok) { lastError = "SetViewDirection 需要方向向量或三点坐标"; made = nullptr; return true; }
+        const double len = std::sqrt(vx * vx + vy * vy + vz * vz);
+        if (!(len > 1e-12)) { lastError = "方向向量不能为零"; made = nullptr; return true; }
+        double s = vz / len;
+        if (s < -1.0) s = -1.0;
+        if (s > 1.0) s = 1.0;
+        view3d.pitch = std::asin(s) * 180.0 / M_PI;
+        view3d.yaw = std::atan2(vy, vx) * 180.0 / M_PI;
+        return true;
+    }
+    // ---- 1.6.8 子批四：样式/脚本族（渲染协议扩展批；上游 ScriptingCommand
+    // ProcessorFactory / CmdSet* 同口径。全部无产物命令：成功 = made 空且
+    // lastError 空）----
+    if (cmdLower == "setfixed" && (a.size() == 2 || a.size() == 3)) {
+        GeoElement *g = lookup(a[0]);
+        if (!g) { lastError = "未找到对象 " + a[0]; made = nullptr; return true; }
+        bool b = false;
+        if (!boolArg(a[1], b)) { lastError = "SetFixed 需要布尔值"; made = nullptr; return true; }
+        // 第三参（可选选择）上游 SelectionAllowedModel——本内核无选择限制，
+        // 接受并忽略
+        g->fixed = b;
+        return true;
+    }
+    if (cmdLower == "setlinestyle" && a.size() == 2) {
+        GeoElement *g = lookup(a[0]);
+        if (!g) { lastError = "未找到对象 " + a[0]; made = nullptr; return true; }
+        double v = 0;
+        if (!numArg(a[1], v)) { lastError = "SetLineStyle 需要数值"; made = nullptr; return true; }
+        // 上游口径：索引 0..4（0 实线 1 长虚 2 短虚 3 点线 4 点划），越界归 0
+        int t = (int)std::lround(v);
+        if (t < 0 || t > 4) t = 0;
+        g->lineStyleType = t;
+        return true;
+    }
+    if (cmdLower == "setpointstyle" && a.size() == 2) {
+        GeoPoint *p = lookupPoint(a[0]);
+        if (!p) { lastError = "SetPointStyle 需要点对象 " + a[0]; made = nullptr; return true; }
+        double v = 0;
+        if (!numArg(a[1], v)) { lastError = "SetPointStyle 需要数值"; made = nullptr; return true; }
+        int t = (int)std::lround(v);
+        if (t < 0) t = 0;
+        if (t > 10) t = 10;   // 上游 EuclidianStyleConstants 0..10
+        p->pointStyle = t;
+        return true;
+    }
+    if (cmdLower == "setdecoration" && a.size() == 2) {
+        GeoElement *g = lookup(a[0]);
+        if (!g) { lastError = "未找到对象 " + a[0]; made = nullptr; return true; }
+        double v = 0;
+        if (!numArg(a[1], v)) { lastError = "SetDecoration 需要数值"; made = nullptr; return true; }
+        // 上游：角/线段=装饰形序号，可填充对象=FillType 序号——本内核渲染
+        // 暂无装饰形/填充图案，仅存档往返
+        int t = (int)std::lround(v);
+        g->deco = t < 0 ? 0 : t;
+        return true;
+    }
+    if (cmdLower == "setlabelmode" && a.size() == 2) {
+        GeoElement *g = lookup(a[0]);
+        if (!g) { lastError = "未找到对象 " + a[0]; made = nullptr; return true; }
+        double v = 0;
+        if (!numArg(a[1], v)) { lastError = "SetLabelMode 需要数值"; made = nullptr; return true; }
+        int t = (int)std::lround(v);
+        if (t < 0) t = 0;
+        if (t > 3) t = 3;   // 上游 0 名称 1 名称+值 2 值 3 标题
+        g->labelMode = t;
+        return true;
+    }
+    if (cmdLower == "setcaption" && a.size() == 2) {
+        GeoElement *g = lookup(a[0]);
+        if (!g) { lastError = "未找到对象 " + a[0]; made = nullptr; return true; }
+        // 上游 CmdSetCaption：设标题并自动切 LABEL_CAPTION
+        g->caption = unquote(a[1]);
+        g->labelMode = 3;
+        return true;
+    }
+    if (cmdLower == "showlabel" && a.size() == 2) {
+        GeoElement *g = lookup(a[0]);
+        if (!g) { lastError = "未找到对象 " + a[0]; made = nullptr; return true; }
+        bool b = false;
+        if (!boolArg(a[1], b)) { lastError = "ShowLabel 需要布尔值"; made = nullptr; return true; }
+        g->labelVisible = b;
+        return true;
+    }
+    if ((cmdLower == "showlayer" || cmdLower == "hidelayer") && a.size() == 1) {
+        double v = 0;
+        if (!numArg(a[0], v)) { lastError = "ShowLayer/HideLayer 需要层数值"; made = nullptr; return true; }
+        // 上游 MAX_LAYERS=9；越界静默接受（上游同款直接返回）
+        int layer = (int)std::lround(v);
+        const bool show = cmdLower == "showlayer";
+        for (auto &g : geos_) {
+            if (g->layer == layer) g->visible = show;
+        }
+        return true;
+    }
+    if (cmdLower == "setlineopacity" && a.size() == 2) {
+        GeoElement *g = lookup(a[0]);
+        if (!g) { lastError = "未找到对象 " + a[0]; made = nullptr; return true; }
+        double v = 0;
+        if (!numArg(a[1], v)) { lastError = "SetLineOpacity 需要数值（0..1）"; made = nullptr; return true; }
+        // 上游口径：参数 0..1 钳位 → 百分比
+        if (v < 0) v = 0;
+        if (v > 1) v = 1;
+        g->lineOpacity = (int)std::lround(v * 100.0);
+        return true;
+    }
+    if (cmdLower == "setlevelofdetail" && a.size() == 2) {
+        GeoElement *g = lookup(a[0]);
+        if (!g) { lastError = "未找到对象 " + a[0]; made = nullptr; return true; }
+        double v = 0;
+        if (!numArg(a[1], v)) { lastError = "SetLevelOfDetail 需要数值"; made = nullptr; return true; }
+        // 上游仅 SurfaceEvaluable（曲面）有效；其余对象静默接受
+        if (GeoSurface *sf = dynamic_cast<GeoSurface *>(g)) {
+            sf->lodQuality = v >= 1.0;   // ≥1=QUALITY 否则 SPEED
+        }
+        return true;
+    }
+    if (cmdLower == "setimage" && a.size() == 2) {
+        GeoElement *g = lookup(a[0]);
+        if (!g) { lastError = "未找到对象 " + a[0]; made = nullptr; return true; }
+        GeoImage *im = dynamic_cast<GeoImage *>(lookup(a[1]));
+        if (!im) { lastError = "SetImage 第二参须为图片对象"; made = nullptr; return true; }
+        if (im->mediaName.empty()) {
+            lastError = "图片 " + a[1] + " 尚无媒体数据"; made = nullptr; return true;
+        }
+        // 上游 FillType.IMAGE：可填充对象的填充图案取该图片。本内核填充仍
+        // 为平色，mediaName 存档往返
+        g->fillImage = im->mediaName;
+        return true;
+    }
+    if (cmdLower == "setdynamiccolor" && (a.size() == 4 || a.size() == 5)) {
+        GeoElement *g = lookup(a[0]);
+        if (!g) { lastError = "未找到对象 " + a[0]; made = nullptr; return true; }
+        // 分量表达式即时校验（可解析、无 x/y、引用均为数值对象）——失败不落
+        auto chk = [&](const std::string &src) -> bool {
+            Expr e;
+            std::string err;
+            if (!e.parse(src, err, std::string(), true) || e.containsX()
+                || e.containsY()) {
+                lastError = "动态颜色分量须为数值表达式: " + src;
+                return false;
+            }
+            for (const std::string &rn : e.refs()) {
+                if (!dynamic_cast<GeoNumeric *>(lookup(rn))) {
+                    lastError = "动态颜色引用须为数值对象: " + rn;
+                    return false;
+                }
+            }
+            return true;
+        };
+        for (size_t k = 1; k < a.size(); ++k) {
+            if (!chk(a[k])) { made = nullptr; return true; }
+        }
+        g->dynR = a[1];
+        g->dynG = a[2];
+        g->dynB = a[3];
+        g->dynA = a.size() == 5 ? a[4] : std::string();
+        evalScriptedProps();
+        return true;
+    }
+    if (cmdLower == "setconditiontoshowobject" && a.size() == 2) {
+        GeoElement *g = lookup(a[0]);
+        if (!g) { lastError = "未找到对象 " + a[0]; made = nullptr; return true; }
+        // 上游第二参为布尔对象（非表达式串）——按 label 现查，无悬垂
+        GeoNumeric *c = dynamic_cast<GeoNumeric *>(lookup(a[1]));
+        if (!c) {
+            lastError = "SetConditionToShowObject 第二参须为布尔对象 " + a[1];
+            made = nullptr;
+            return true;
+        }
+        g->condShow = a[1];
+        evalScriptedProps();
+        return true;
+    }
+    if (cmdLower == "setbackgroundcolor" && a.size() >= 2) {
+        GeoText *t = dynamic_cast<GeoText *>(lookup(a[0]));
+        if (!t) { lastError = "SetBackgroundColor 需要文本对象 " + a[0]; made = nullptr; return true; }
+        // 颜色口径与 SetColor 同款（命名色 / #RRGGBB / r,g,b）
+        GeoColor col;
+        bool okCol = false;
+        if (a.size() >= 4) {
+            double r = 0, gg = 0, bb = 0;
+            if (numArg(a[1], r) && numArg(a[2], gg) && numArg(a[3], bb)) {
+                auto ch = [&](double v) {
+                    double tv = v > 1.0 ? v : v * 255.0;
+                    return (int)std::lround(tv < 0 ? 0 : (tv > 255 ? 255 : tv));
+                };
+                col = GeoColor{ ch(r), ch(gg), ch(bb) };
+                okCol = true;
+            }
+        } else {
+            std::string s = unquote(a[1]);
+            if (!s.empty() && s[0] == '#') {
+                auto hv = [](char c) -> int {
+                    if (c >= '0' && c <= '9') return c - '0';
+                    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                    return -1;
+                };
+                if (s.size() >= 7) {
+                    int r = hv(s[1]) * 16 + hv(s[2]);
+                    int gg = hv(s[3]) * 16 + hv(s[4]);
+                    int bb = hv(s[5]) * 16 + hv(s[6]);
+                    if (r >= 0 && gg >= 0 && bb >= 0) { col = GeoColor{ r, gg, bb }; okCol = true; }
+                }
+            } else if (namedColor(ToLower(s), col)) {
+                okCol = true;
+            }
+        }
+        if (!okCol) { lastError = "无法识别颜色（命名色 / #RRGGBB / r,g,b）"; made = nullptr; return true; }
+        t->hasBg = true;
+        t->bg = col;
+        return true;
+    }
+    if (cmdLower == "setperspective" && a.size() == 1) {
+        // 上游透视码："G"=代数+平面、"3D"、"G3D"…；本内核支持 G / 3D / G3D
+        std::string code = ToLower(unquote(a[0]));
+        if (code == "g") {
+            perspective = code;
+            want3D = false;
+            return true;
+        }
+        if (code == "3d" || code == "g3d") {
+            perspective = code;
+            want3D = true;   // ETS 轮询 kernelWant3D 切 view3dOn
+            return true;
+        }
+        lastError = "不支持的透视 " + code + "（支持 G / 3D / G3D）";
+        made = nullptr;
+        return true;
+    }
+    if (cmdLower == "setconstructionstep" && a.size() == 1) {
+        double v = 0;
+        if (!numArg(a[0], v)) { lastError = "SetConstructionStep 需要数值"; made = nullptr; return true; }
+        // 上游：step = round(n-1) 钳到 [0, maxStep-1]；本内核构造步 1 起
+        //（showStep = step+1，渲染只画构造步 ≤ showStep 的对象）
+        int step = (int)std::lround(v - 1.0);
+        const int maxStep = (int)geos_.size();
+        if (maxStep > 0) {
+            if (step > maxStep - 1) step = maxStep - 1;
+            if (step < 0) step = 0;
+            showStep = step + 1;
+        } else {
+            showStep = INT_MAX;
+        }
+        return true;
+    }
+    if (cmdLower == "setactiveview" && a.size() == 1) {
+        double v = 0;
+        if (!numArg(a[0], v)) { lastError = "SetActiveView 需要数值"; made = nullptr; return true; }
+        // 上游 1=平面视图 2=第二平面视图 -1=3D；本内核无第二平面视图，
+        // 2 与 -1 均映射 3D
+        const int n = (int)std::lround(v);
+        if (n == 1) { activeView = 1; return true; }
+        if (n == 2 || n == -1) { activeView = 2; return true; }
+        lastError = "SetActiveView 仅支持 1（2D）/ 2 或 -1（3D）";
+        made = nullptr;
+        return true;
+    }
+    if (cmdLower == "pan" && a.size() == 2) {
+        double x = 0, y = 0;
+        if (!numArg(a[0], x) || !numArg(a[1], y)) {
+            lastError = "Pan 需要（x, y）像素量"; made = nullptr; return true;
+        }
+        // 上游 translateCoordSystemInPixels(x, -y)：视图右移 x 像素、上移
+        // y 像素（内容反向）。3D 沿用 panBy（内容跟手口径取反）
+        if (activeView == 2) {
+            view3d.panBy(-x, y);
+        } else {
+            view.xZero -= x;
+            view.yZero += y;
+        }
+        return true;
+    }
+    if (cmdLower == "setspinspeed" && a.size() == 1) {
+        double v = 0;
+        if (!numArg(a[0], v)) { lastError = "SetSpinSpeed 需要数值"; made = nullptr; return true; }
+        // 上游 setRotContinueAnimation(0, v*0.01)：度/帧口径（View3D 定时器
+        // 按此推进 yaw；负值反向）
+        view3d.spinSpeed = v * 0.01;
+        return true;
+    }
+    if (cmdLower == "settooltipmode" && a.size() == 2) {
+        GeoElement *g = lookup(a[0]);
+        if (!g) { lastError = "未找到对象 " + a[0]; made = nullptr; return true; }
+        double v = 0;
+        if (!numArg(a[1], v)) { lastError = "SetTooltipMode 需要数值"; made = nullptr; return true; }
+        // 本内核无悬浮提示 UI，仅存档往返
+        g->tooltipMode = (int)std::lround(v);
+        return true;
+    }
+
+    // 1.6.8 翻案 StartRecord（上游 CmdStartRecord：0 参 = 恢复全部轨迹；
+    // 1 参布尔对象/字面量 true = 恢复、false = 暂停——TraceManager.
+    // pauseAllTraces 全局口径，非单点 SetTrace）
+    if (cmdLower == "startrecord") {
+        if (a.empty()) { tracesPaused = false; return true; }
+        if (a.size() == 1) {
+            bool b = false;
+            bool okb = boolArg(a[0], b);
+            if (!okb) {
+                GeoElement *gb0 = lookup(Trim(a[0]));
+                GeoBoolean *gbp = gb0 ? dynamic_cast<GeoBoolean *>(gb0) : nullptr;
+                if (gbp) { b = gbp->value != 0.0; okb = true; }
+            }
+            if (!okb) { lastError = "StartRecord 需要布尔值或布尔对象"; made = nullptr; return true; }
+            tracesPaused = !b;
+            return true;
+        }
+        lastError = "StartRecord 仅支持 0 或 1 个参数";
+        made = nullptr;
+        return true;
+    }
 
     if (cmdLower == "midpoint" && a.size() == 2) {
         auto pts = needPts(2);
@@ -11776,6 +13253,50 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         made = std::move(cv);
         return true;
     }
+    // 1.6.7 阶段三：ParametricDerivative(曲线) 参数曲线导数（上游
+    // AlgoParametricDerivative）。输出曲线 (x(t), y'(t)/x'(t))——同 t 参数化，
+    // 纵坐标=dy/dx 斜率函数。本内核 2D 参数曲线为 GeoCurve3（z 恒 0）；分量
+    // 无 Expr 可符号求导，故用 altT 数值微分（中心差分）生成派生曲线
+    //（update 采样与绘制均经 evalT，一处生效）。
+    if (cmdLower == "parametricderivative" && a.size() == 1) {
+        GeoCurve3 *src = dynamic_cast<GeoCurve3 *>(lookup(a[0]));
+        if (!src || !src->ok) {
+            lastError = "ParametricDerivative 需要已定义的参数曲线（Curve(...)）";
+            made = nullptr;
+            return true;
+        }
+        auto nc = std::make_unique<GeoCurve3>();
+        GeoCurve3 *s = src;
+        nc->tName = src->tName;
+        nc->tSlider = src->tSlider;
+        nc->refDeps = src->refDeps;
+        nc->srcX = src->srcX;
+        nc->srcY = "y'(" + src->tName + ")/x'(" + src->tName + ")";
+        nc->srcZ = "0";
+        nc->altT = [s](double t, double &ox, double &oy, double &oz) {
+            const double h = 1e-6;
+            double x0, y0, z0, xp, yp, zp, xm, ym, zm;
+            s->evalT(t, x0, y0, z0);
+            s->evalT(t + h, xp, yp, zp);
+            s->evalT(t - h, xm, ym, zm);
+            const double dx = (xp - xm) / (2 * h);
+            const double dy = (yp - ym) / (2 * h);
+            ox = x0;
+            oy = (dx != 0.0) ? dy / dx : NAN;
+            oz = 0.0;
+        };
+        nc->cmdName = "ParametricDerivative";
+        nc->cmdArgs = { a[0] };
+        nc->inputs = { src };
+        nc->update();
+        if (!nc->ok) {
+            lastError = "ParametricDerivative：导数曲线在参数域内未定义（含竖直切线）";
+            made = nullptr;
+            return true;
+        }
+        made = std::move(nc);
+        return true;
+    }
     if (cmdLower == "angle" && a.size() == 3) {
         // Angle(A,B,C)：从 BA 逆时针到 BC 的角度（度，0..360），画布画弧
         auto pts = needPts(3);
@@ -13363,8 +14884,11 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
             return true;
         }
         GeoVector *vv = vec;
+        // 1.6.8 遗留修复：向量分量一律走 ex*/ey* 访问器——image 向量（字面量
+        // 两点式 Vector((0,1),(2,3))、位置向量 Vector(P)、相等向量 Vector(P,v)）
+        // 的 p1/p2 为空、几何取 ix*/iy* 缓存；旧实现直解 p1->x/p2->x 空指针崩溃。
         made = makeImage(obj, "Translate", { a[0], a[1] }, [vv](double x, double y) {
-            return std::make_pair(x + vv->p2->x - vv->p1->x, y + vv->p2->y - vv->p1->y);
+            return std::make_pair(x + vv->ex2() - vv->ex1(), y + vv->ey2() - vv->ey1());
         }, std::function<double(double)>(), vec);
         if (!made) lastError = "Translate 暂不支持该对象类型";
         return true;
@@ -13700,6 +15224,51 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         return true;
     }
 
+    // ---------- 1.6.7 阶段三：NInvert(f) 函数数值反演 ----------
+    // 上游 CmdInvert(numeric=true) → AlgoFunctionInvert：优先符号反演，失败
+    // 走 CAS Invert(f)。本内核无符号反演树，改数值口径：g(x)=满足 f(y)=x
+    // 的 y（区间扫描变号 + 二分），产物为 alt 闭包函数（可绘制/可引用）——
+    // 语义即「数值反函数」。单调函数唯一；多值函数取扫描所得最左分支。
+    if (cmdLower == "ninvert" && a.size() == 1) {
+        GeoFunction *f = resolveFunctionArg(a[0]);
+        if (!f) { lastError = "NInvert 需要（函数）"; made = nullptr; return true; }
+        auto g = std::make_unique<GeoFunction>();
+        GeoFunction *src = f;
+        g->alt = [src](double x) -> double {
+            const double LO = -100.0, HI = 100.0;
+            const int N = 4000;
+            double prevY = LO;
+            double prevV = src->evalAt(LO) - x;
+            if (std::isfinite(prevV) && std::fabs(prevV) < 1e-14) return prevY;
+            for (int i = 1; i <= N; ++i) {
+                const double y = LO + (HI - LO) * i / N;
+                const double v = src->evalAt(y) - x;
+                if (std::isfinite(prevV) && std::isfinite(v)
+                    && (prevV <= 0) != (v <= 0)) {
+                    double a2 = prevY, b2 = y, fa = prevV;
+                    for (int it = 0; it < 100; ++it) {
+                        const double mid = 0.5 * (a2 + b2);
+                        const double fm = src->evalAt(mid) - x;
+                        if (!std::isfinite(fm)) break;
+                        if ((fa <= 0) != (fm <= 0)) b2 = mid;
+                        else { a2 = mid; fa = fm; }
+                    }
+                    return 0.5 * (a2 + b2);
+                }
+                prevY = y;
+                prevV = v;
+            }
+            return NAN;
+        };
+        g->src = "NInvert(" + a[0] + ")";
+        g->cmdName = "NInvert";
+        g->cmdArgs = { a[0] };
+        g->inputs = { f };
+        g->update();
+        made = std::move(g);
+        return true;
+    }
+
     // ---------- N6 函数分析 ----------
 
     // Derivative(f) / Derivative(f, n)：数值导数（中心差分，n 阶迭代）。
@@ -13867,15 +15436,33 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
     // evalCxAt；含 i 的内联式经 refs 重解析为匿名函数，体内引用仅放行
     // i）；CSolve 非多项式回落复域牛顿超越求根（多初值串行，首个收敛
     // 根，未收敛给文案），ComplexRoots 维持多项式口径
-    if ((cmdLower == "complexroots" || cmdLower == "csolve")
+    if ((cmdLower == "complexroots" || cmdLower == "csolve"
+         || cmdLower == "csolutions")
         && (a.size() == 1 || a.size() == 2)) {
-        GeoFunction *f = resolveFunctionArg(a[0]);
+        // 1.6.7 阶段二：CSolve/CSolutions 亦接受方程形式 lhs=rhs，先拆成
+        // lhs-(rhs) 表达式（顶层 '='，引号/括号感知）再按函数求根。
+        std::string csExpr = a[0];
+        {
+            int d = 0; bool inQ = false; size_t ep = std::string::npos;
+            for (size_t ci = 0; ci < csExpr.size(); ++ci) {
+                char c = csExpr[ci];
+                if (inQ) { if (c == '"') inQ = false; continue; }
+                if (c == '"') { inQ = true; continue; }
+                if (c == '(') ++d;
+                else if (c == ')') --d;
+                else if (c == '=' && d == 0) { ep = ci; break; }
+            }
+            if (ep != std::string::npos)
+                csExpr = "(" + Trim(csExpr.substr(0, ep)) + ")-("
+                       + Trim(csExpr.substr(ep + 1)) + ")";
+        }
+        GeoFunction *f = resolveFunctionArg(csExpr);
         if (!f) {
             // 157包：实参含 i 的内联式（(1+i)x^2+1 类）——refs 模式重
             // 解析为匿名函数；体内引用仅放行 i，其余维持原错误
             std::string berr;
             Expr bx;
-            bool refsOk = bx.parse(a[0], berr, std::string(), true)
+            bool refsOk = bx.parse(csExpr, berr, std::string(), true)
                 && bx.containsX();
             if (refsOk) {
                 for (const std::string &rn : bx.refs()) {
@@ -13884,7 +15471,7 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
             }
             if (!refsOk) { made = nullptr; return true; }   // lastError 已填
             auto anon2 = std::make_unique<GeoFunction>();
-            anon2->src = a[0];
+            anon2->src = csExpr;
             anon2->body = std::move(bx);
             f = anon2.release();
             lastError.clear();   // 157包 兜底成功路径：清 resolveFunctionArg 的残留文案
@@ -13924,7 +15511,7 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
                 for (double v : c0) cc.push_back(CxVal{v, 0.0});
             }
         }
-        if (!polyOk && cmdLower == "csolve") {
+        if (!polyOk && (cmdLower == "csolve" || cmdLower == "csolutions")) {
             // 157包 超越方程：复域牛顿（单根，创建期即求；calc 重跑同初值
             // 序列确定性复现）
             std::vector<CxVal> nroots = CxNewtonRoot(sampleZ);
@@ -13933,7 +15520,7 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
                 made = nullptr;
                 return true;
             }
-            const std::string disp2 = "CSolve";
+            const std::string disp2 = cmdLower == "csolutions" ? "CSolutions" : "CSolve";
             auto out = std::make_unique<GeoList>();
             GeoFunction *src = f;
             out->calc = [src, iRes](GeoList *g) {
@@ -13965,7 +15552,8 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
             made = nullptr;
             return true;
         }
-        const std::string disp = cmdLower == "complexroots" ? "ComplexRoots" : "CSolve";
+        const std::string disp = cmdLower == "complexroots" ? "ComplexRoots"
+                               : cmdLower == "csolutions" ? "CSolutions" : "CSolve";
         const bool cxM = cxMode;
         auto out = std::make_unique<GeoList>();
         GeoFunction *src = f;
@@ -14019,7 +15607,12 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
     // 输出数值列表 {2, -2}（无符号解算能力，数值解口径）。方程含滑条引用
     // / 用户函数调用时 refs 模式解析，依随重算（拖滑条解随动）。多变量
     // 方程组不支持（官方组形式维持 skipped 口径）
-    if (cmdLower == "solve" && (a.size() == 1 || a.size() == 2)) {
+    // 1.6.7 阶段二：Solutions/NSolve/NSolutions 与 Solve 同口径（本内核统一
+    // 数值求根——DK 精解多项式、区间扫描+二分超越方程），仅命令名不同。
+    // 1.6.7 阶段三：PlotSolve 同 CmdSolve 根核，产物改为可见解点列表。
+    if ((cmdLower == "solve" || cmdLower == "solutions" || cmdLower == "nsolve"
+         || cmdLower == "nsolutions" || cmdLower == "plotsolve")
+        && (a.size() == 1 || a.size() == 2)) {
         const std::string &eq = a[0];
         std::string varName = a.size() == 2 ? a[1] : "x";
         bool varOk = !varName.empty()
@@ -14170,9 +15763,35 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
             out.swap(dd);
         };
         auto out = std::make_unique<GeoList>();
+        // PlotSolve：上游 CmdSolve(PlotSolve) 仅 1 参，输出解点列表（画在
+        // x 轴上的点 (xj,0)，可见可绘制；根核与 Solve 完全同源）。
+        if (cmdLower == "plotsolve") {
+            if (a.size() != 1) {
+                lastError = "PlotSolve 仅接受一个方程";
+                made = nullptr;
+                return true;
+            }
+            out->calc = [solveRoots](GeoList *g) {
+                std::vector<double> rs;
+                solveRoots(rs);
+                g->points.clear();
+                g->pointRefs.clear();
+                for (double v : rs) g->points.emplace_back(v, 0.0);
+            };
+            out->update();
+            out->visible = true;
+            out->cmdName = "PlotSolve";
+            out->cmdArgs = { a[0] };
+            for (const auto &d : sdeps) out->inputs.push_back(d.second);
+            for (const auto &d : sfns) out->inputs.push_back(d.second);
+            made = std::move(out);
+            return true;
+        }
         out->calc = [solveRoots](GeoList *g) { solveRoots(g->values); };
         out->update();
-        out->cmdName = "Solve";
+        out->cmdName = cmdLower == "solve" ? "Solve"
+                     : cmdLower == "solutions" ? "Solutions"
+                     : cmdLower == "nsolve" ? "NSolve" : "NSolutions";
         out->cmdArgs = { a[0] };
         if (a.size() == 2) out->cmdArgs.push_back(a[1]);
         // 1.5.7 符号解：值列 {x=−2, x=2}（变量名取用户原输入；命令重放
@@ -18781,6 +20400,87 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         made = std::move(sp);
         return true;
     }
+    // 1.6.7 阶段三：DataFunction(xs, ys[, var]) 列表数据样条函数
+    // 上游 CmdDataFunction：Function(<listX>,<listY>[,arg]) → DATA 运算的
+    // GeoFunction（样条插值）。本内核以自然三次样条 y(x) 实现（与 Spline 命令
+    // 同一三弯矩方程，但自变量=x、按升序点对插值），产物为 alt 闭包函数。
+    // 点对在构造期快照（静态数据函数；源列表后续改动不追溯，与自由数据口径一致）。
+    if (cmdLower == "datafunction" && (a.size() == 2 || a.size() == 3)) {
+        bool lx = false, ly = false;
+        GeoList *LX = listArg(a[0], lx);
+        GeoList *LY = listArg(a[1], ly);
+        if (!LX || !LY || LX->values.size() != LY->values.size()
+            || LX->values.size() < 2) {
+            lastError = "DataFunction 需要（x 列表, y 列表）等长且≥2 点";
+            made = nullptr;
+            return true;
+        }
+        if (a.size() == 3) {
+            // 第三参（上游为函数自变量/复合式）：本实现仅接受裸变量名 x/t
+            const std::string &v3 = a[2];
+            if (!(v3 == "x" || v3 == "t" || v3 == "u" || v3 == "v")) {
+                lastError = "DataFunction 第三参仅支持变量名 x/t/u/v";
+                made = nullptr;
+                return true;
+            }
+        }
+        std::vector<std::pair<double, double>> P;
+        for (size_t i = 0; i < LX->values.size(); ++i)
+            P.emplace_back(LX->values[i], LY->values[i]);
+        std::sort(P.begin(), P.end(),
+                  [](const std::pair<double, double> &A,
+                     const std::pair<double, double> &B) { return A.first < B.first; });
+        const size_t n = P.size();
+        std::vector<double> h(n - 1, 0.0);
+        for (size_t i = 0; i + 1 < n; ++i) h[i] = P[i + 1].first - P[i].first;
+        auto solveM = [&](const std::vector<double> &val) {
+            std::vector<double> M(n, 0.0);
+            if (n <= 2) return M;
+            const int m = (int)n - 2;
+            std::vector<double> aa(m), bb(m), cc(m), dd(m);
+            for (int i = 0; i < m; ++i) {
+                const int k = i + 1;
+                const double h0 = h[k - 1], h1 = h[k];
+                aa[i] = h0; bb[i] = 2.0 * (h0 + h1); cc[i] = h1;
+                dd[i] = (h0 > 0 && h1 > 0)
+                    ? 6.0 * ((val[k + 1] - val[k]) / h1
+                           - (val[k] - val[k - 1]) / h0) : 0.0;
+            }
+            for (int i = 1; i < m; ++i) {
+                const double w = bb[i - 1] != 0 ? aa[i] / bb[i - 1] : 0.0;
+                bb[i] -= w * cc[i - 1];
+                dd[i] -= w * dd[i - 1];
+            }
+            std::vector<double> xx(m);
+            xx[m - 1] = bb[m - 1] != 0 ? dd[m - 1] / bb[m - 1] : 0.0;
+            for (int i = m - 2; i >= 0; --i)
+                xx[i] = bb[i] != 0 ? (dd[i] - cc[i] * xx[i + 1]) / bb[i] : 0.0;
+            for (int i = 0; i < m; ++i) M[i + 1] = xx[i];
+            return M;
+        };
+        const std::vector<double> M = solveM(
+            [&] { std::vector<double> vy(n); for (size_t i = 0; i < n; ++i) vy[i] = P[i].second; return vy; }());
+        auto g = std::make_unique<GeoFunction>();
+        g->alt = [P, h, M, n](double x) -> double {
+            if (x <= P.front().first) return P.front().second;
+            if (x >= P.back().first) return P.back().second;
+            size_t i = 0;
+            while (i + 2 < n && x > P[i + 1].first) ++i;
+            const double hh = h[i];
+            if (hh <= 0) return P[i].second;
+            const double A = (P[i + 1].first - x) / hh;
+            const double B = (x - P[i].first) / hh;
+            return A * P[i].second + B * P[i + 1].second
+                 + (A * A * A - A) * M[i] * hh * hh / 6.0
+                 + (B * B * B - B) * M[i + 1] * hh * hh / 6.0;
+        };
+        g->src = "DataFunction(" + a[0] + ", " + a[1] + ")";
+        g->cmdName = "DataFunction";
+        g->cmdArgs = { a[0], a[1] };
+        g->update();
+        made = std::move(g);
+        return true;
+    }
     if (cmdLower == "beziercurve" && a.size() == 4) {
         std::vector<GeoPoint *> cps;
         for (const std::string &s : a) {
@@ -20519,6 +22219,405 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         if (!litX) l->inputs = { Lp };
         l->update();
         made = std::move(l);
+        return true;
+    }
+
+    // 1.6.7 阶段四 Cubic(点…) → 过点三次隐式曲线（上游 AlgoCubic 重心三次
+    // 曲线；我方无 GeoImplicit 对象，按 FitImplicit 同口径出 GeoLocus 网格
+    // 扫描）。未知数为二元三次单项式系数（i+j≤3，共 10 项），9 点唯一确定
+    // （10 未知去尺度）；少于 9 点欠定，取幂迭代零空间一组解。点可给单点
+    // 列表或 5..9 个点参。
+    if (cmdLower == "cubic") {
+        std::vector<GeoPoint *> refs;
+        std::vector<std::pair<double, double>> lits;
+        bool okArgs = true;
+        if (a.size() == 1) {
+            bool litP = false;
+            GeoList *Lp = listArg(a[0], litP, true);
+            if (Lp && Lp->isPointList()) {
+                for (size_t k = 0; k < Lp->points.size(); ++k) {
+                    GeoPoint *rp = nullptr;
+                    if (k < Lp->pointRefs.size() && !Lp->pointRefs[k].empty()) {
+                        rp = dynamic_cast<GeoPoint *>(lookup(Lp->pointRefs[k]));
+                    }
+                    refs.push_back(rp);
+                    lits.push_back(rp ? std::make_pair(0.0, 0.0)
+                                      : std::make_pair(Lp->points[k].first,
+                                                       Lp->points[k].second));
+                }
+            } else {
+                okArgs = false;
+            }
+        } else if (a.size() >= 5 && a.size() <= 9) {
+            for (const auto &arg : a) {
+                CmdPt cp;
+                if (!cmdPointArg(arg, cp)) { okArgs = false; break; }
+                if (cp.ref) { refs.push_back(cp.ref); lits.push_back({0.0, 0.0}); }
+                else { refs.push_back(nullptr); lits.push_back({cp.x, cp.y}); }
+            }
+        } else {
+            okArgs = false;
+        }
+        if (!okArgs || refs.size() < 5 || refs.size() > 9) {
+            lastError = "Cubic 需 5..9 个点（点列表或点参）";
+            made = nullptr;
+            return true;
+        }
+        auto refsC = refs;
+        auto litsC = lits;
+        auto lc = std::make_unique<GeoLocus>();
+        lc->cmdName = "Cubic";
+        lc->cmdArgs = a;
+        lc->locusCalc = [refsC, litsC](GeoLocus *L) {
+            const int order = 3;
+            const int m = (order + 1) * (order + 2) / 2;   // 10
+            std::vector<std::pair<double, double>> P;
+            for (size_t k = 0; k < refsC.size(); ++k) {
+                double px = refsC[k] ? refsC[k]->x : litsC[k].first;
+                double py = refsC[k] ? refsC[k]->y : litsC[k].second;
+                P.push_back({px, py});
+            }
+            const size_t n = P.size();
+            std::vector<std::vector<double>> A(n, std::vector<double>(m, 0.0));
+            for (size_t r = 0; r < n; ++r) {
+                const double px = P[r].first, py = P[r].second;
+                int c = 0;
+                for (int i = 0; i <= order; ++i)
+                    for (int xp = 0; xp <= i; ++xp) {
+                        const int yp = i - xp;
+                        A[r][c++] = std::pow(px, xp) * std::pow(py, yp);
+                    }
+            }
+            // 高斯消元（列主元 RREF）求零空间一组基向量（n≤9<m，必有一自由元）
+            std::vector<int> pivotCol;
+            size_t rk = 0;
+            for (int col = 0; col < m && rk < n; ++col) {
+                size_t piv = rk; double best = 0;
+                for (size_t r = rk; r < n; ++r)
+                    if (std::fabs(A[r][col]) > best) { best = std::fabs(A[r][col]); piv = r; }
+                if (best < 1e-10) continue;
+                std::swap(A[rk], A[piv]);
+                const double d = A[rk][col];
+                for (int c2 = 0; c2 < m; ++c2) A[rk][c2] /= d;
+                for (size_t r = 0; r < n; ++r) {
+                    if (r == rk) continue;
+                    const double f = A[r][col];
+                    if (f == 0.0) continue;
+                    for (int c2 = 0; c2 < m; ++c2) A[r][c2] -= f * A[rk][c2];
+                }
+                pivotCol.push_back(col);
+                ++rk;
+            }
+            std::vector<char> isPiv(m, 0);
+            for (int pc : pivotCol) isPiv[pc] = 1;
+            int freeCol = -1;
+            for (int c2 = 0; c2 < m; ++c2) if (!isPiv[c2]) { freeCol = c2; break; }
+            std::vector<double> coeffs(m, 0.0);
+            if (freeCol >= 0) {
+                coeffs[freeCol] = 1.0;
+                for (size_t i = 0; i < pivotCol.size(); ++i)
+                    coeffs[pivotCol[i]] = -A[i][freeCol];
+            }
+            auto poly = [coeffs](double x, double y) {
+                double acc = 0; int c = 0;
+                for (int i = 0; i <= 3; ++i)
+                    for (int xp = 0; xp <= i; ++xp) {
+                        const int yp = i - xp;
+                        acc += coeffs[c++] * std::pow(x, xp) * std::pow(y, yp);
+                    }
+                return acc;
+            };
+            L->pts.clear();
+            const double lo = -10, hi = 10, step = 0.1;
+            for (double y = lo; y <= hi + 1e-9; y += step) {
+                double prevF = poly(lo, y);
+                for (double x = lo + step; x <= hi + 1e-9; x += step) {
+                    const double curF = poly(x, y);
+                    if (std::isfinite(prevF) && std::isfinite(curF)
+                        && ((prevF <= 0) != (curF <= 0))) {
+                        L->pts.push_back(x); L->pts.push_back(y);
+                    }
+                    prevF = curF;
+                }
+            }
+        };
+        for (GeoPoint *rp : refs) if (rp) lc->inputs.push_back(rp);
+        lc->update();
+        made = std::move(lc);
+        return true;
+    }
+
+    // 1.6.7 阶段四 LocusEquation(点P, 点Q)：P 是随 Q（路径依附点）运动的
+    // 依赖点，返回 P 轨迹的隐式方程（上游 AlgoLocusEquation 走 Botana
+    // 证明机符号消元；我方构造链为数值闭包，按数值口径落地：扫掠采样
+    //（sweepSamples）→ 多项式拟合。轨迹次数 ≤2 → GeoConic2（一般系数
+    // genMode=1，值列直接给隐式方程，同上游「锥曲线」口径）；二次残差
+    // 不收敛 → 升三次 → GeoLocus 网格扫描（Cubic 同款）。采样无噪声，
+    // 真多项式轨迹残差到 1e-9 级，阈值判「精确成立」。
+    if (cmdLower == "locusequation" && a.size() == 2) {
+        GeoPoint *pp = lookupPoint(a[0]);
+        GeoPoint *qq = lookupPoint(a[1]);
+        if (!pp || !qq) {
+            lastError = "LocusEquation 需要（依赖点, 路径点）且两对象须已存在";
+            made = nullptr;
+            return true;
+        }
+        if (!qq->path) {
+            lastError = "LocusEquation 的第二参须为路径依附点（先让点附着到线段/直线/圆/锥曲线等）";
+            made = nullptr;
+            return true;
+        }
+        if (pp->isFree && !pp->calc) {
+            lastError = "LocusEquation 的第一参须为依赖第二参运动的点";
+            made = nullptr;
+            return true;
+        }
+        // 拟合引擎：degree 阶单项式基 RREF 零空间（Cubic 同款列主元法），
+        // 返回 false=点数不足/零空间缺失/残差超阈（不达「精确」判据）
+        auto fitPoly = [](const std::vector<std::pair<double, double>> &P,
+                          int order, std::vector<double> &coeffs) {
+            const size_t n = P.size();
+            const int m = (order + 1) * (order + 2) / 2;
+            if (n < (size_t)m - 1) return false;   // 须欠定出零空间
+            std::vector<std::vector<double>> A(n, std::vector<double>(m, 0.0));
+            for (size_t r = 0; r < n; ++r) {
+                const double px = P[r].first, py = P[r].second;
+                int c = 0;
+                for (int i = 0; i <= order; ++i)
+                    for (int xp = 0; xp <= i; ++xp) {
+                        const int yp = i - xp;
+                        A[r][c++] = std::pow(px, xp) * std::pow(py, yp);
+                    }
+            }
+            std::vector<int> pivotCol;
+            size_t rk = 0;
+            for (int col = 0; col < m && rk < n; ++col) {
+                size_t piv = rk; double best = 0;
+                for (size_t r = rk; r < n; ++r)
+                    if (std::fabs(A[r][col]) > best) { best = std::fabs(A[r][col]); piv = r; }
+                if (best < 1e-10) continue;
+                std::swap(A[rk], A[piv]);
+                const double d = A[rk][col];
+                for (int c2 = 0; c2 < m; ++c2) A[rk][c2] /= d;
+                for (size_t r = 0; r < n; ++r) {
+                    if (r == rk) continue;
+                    const double f = A[r][col];
+                    if (f == 0.0) continue;
+                    for (int c2 = 0; c2 < m; ++c2) A[r][c2] -= f * A[rk][c2];
+                }
+                pivotCol.push_back(col);
+                ++rk;
+            }
+            std::vector<char> isPiv(m, 0);
+            for (int pc : pivotCol) isPiv[pc] = 1;
+            int freeCol = -1;
+            for (int c2 = 0; c2 < m; ++c2) if (!isPiv[c2]) { freeCol = c2; break; }
+            if (freeCol < 0) return false;
+            coeffs.assign(m, 0.0);
+            coeffs[freeCol] = 1.0;
+            for (size_t i = 0; i < pivotCol.size(); ++i)
+                coeffs[pivotCol[i]] = -A[i][freeCol];
+            // 残差校验：全部采样点 |F| ≤ tol 才算「轨迹确为该多项式」
+            double scale = 0;
+            for (int c2 = 0; c2 < m; ++c2) scale = std::max(scale, std::fabs(coeffs[c2]));
+            if (scale < 1e-12) return false;
+            for (const auto &pt : P) {
+                double acc = 0; int c = 0;
+                for (int i = 0; i <= order; ++i)
+                    for (int xp = 0; xp <= i; ++xp) {
+                        const int yp = i - xp;
+                        acc += coeffs[c++] * std::pow(pt.first, xp) * std::pow(pt.second, yp);
+                    }
+                if (std::fabs(acc) > 1e-6 * scale) return false;
+            }
+            return true;
+        };
+        // 采样拟合 → 锥曲线（genMode=1 一般系数）或三次 GeoLocus 的路由闭包
+        //（每次 update 重扫掠重拟合：路径/上游动，方程随动）
+        auto ppC = pp, qqC = qq;
+        auto mkFromSweep = [this, ppC, qqC, fitPoly]()
+            -> std::unique_ptr<GeoElement> {
+            std::vector<std::pair<double, double>> P;
+            if (!sweepSamples(ppC, ppC, qqC, P) || P.size() < 5) return nullptr;
+            std::vector<double> co2;
+            if (fitPoly(P, 2, co2)) {
+                // 单项式序 [x² xy y² x y 1]（order=2 行主序：i=0:1; i=1:x,y;
+                // i=2:x²,xy,y²）→ 上游 matrix 序 [A0 x² A1 y² A2 常数
+                // A3 xy/2 A4 x/2 A5 y/2]，方程 A0x²+2A3xy+A1y²+2A4x+2A5y+A2=0
+                auto cn = std::make_unique<GeoConic2>();
+                cn->genMode = 1;
+                cn->q[0] = co2[3];   // x²
+                cn->q[1] = co2[5];   // y²
+                cn->q[2] = co2[0];   // 常数
+                cn->q[3] = co2[4] / 2;   // xy/2
+                cn->q[4] = co2[1] / 2;   // x/2
+                cn->q[5] = co2[2] / 2;   // y/2
+                cn->classifyFromMatrix(cn->q);
+                return cn;
+            }
+            std::vector<double> co3;
+            if (fitPoly(P, 3, co3)) {
+                auto lc = std::make_unique<GeoLocus>();
+                auto coeffs = co3;
+                lc->locusCalc = [coeffs](GeoLocus *L) {
+                    auto poly = [&coeffs](double x, double y) {
+                        double acc = 0; int c = 0;
+                        for (int i = 0; i <= 3; ++i)
+                            for (int xp = 0; xp <= i; ++xp) {
+                                const int yp = i - xp;
+                                acc += coeffs[c++] * std::pow(x, xp) * std::pow(y, yp);
+                            }
+                        return acc;
+                    };
+                    L->pts.clear();
+                    const double lo = -10, hi = 10, step = 0.1;
+                    for (double y = lo; y <= hi + 1e-9; y += step) {
+                        double prevF = poly(lo, y);
+                        for (double x = lo + step; x <= hi + 1e-9; x += step) {
+                            const double curF = poly(x, y);
+                            if (std::isfinite(prevF) && std::isfinite(curF)
+                                && ((prevF <= 0) != (curF <= 0))) {
+                                L->pts.push_back(x); L->pts.push_back(y);
+                            }
+                            prevF = curF;
+                        }
+                    }
+                };
+                return lc;
+            }
+            return nullptr;
+        };
+        auto first = mkFromSweep();
+        if (!first) {
+            lastError = "LocusEquation 轨迹非低次代数曲线（数值拟合不收敛，暂只支持 ≤3 次隐式轨迹）";
+            made = nullptr;
+            return true;
+        }
+        // 依随重算：把路由闭包挂到产物上（Conic2→calc / Locus→locusCalc 需
+        // 包一层调 sweepSamples 的外层闭包，捕获 this 与两点）
+        if (first->type() == GeoType::Conic2) {
+            GeoConic2 *cn = static_cast<GeoConic2 *>(first.get());
+            cn->calc = [this, ppC, qqC, fitPoly](GeoConic2 *g) {
+                std::vector<std::pair<double, double>> P;
+                if (!sweepSamples(g, ppC, qqC, P) || P.size() < 5) return;
+                std::vector<double> co2;
+                if (!fitPoly(P, 2, co2)) return;
+                g->q[0] = co2[3]; g->q[1] = co2[5]; g->q[2] = co2[0];
+                g->q[3] = co2[4] / 2; g->q[4] = co2[1] / 2; g->q[5] = co2[2] / 2;
+                g->classifyFromMatrix(g->q);
+            };
+            cn->inputs = { pp, qq };
+            cn->cmdName = "LocusEquation";
+            cn->cmdArgs = { a[0], a[1] };
+            cn->update();
+            made = std::move(first);
+            return true;
+        }
+        GeoLocus *lcb = static_cast<GeoLocus *>(first.get());
+        auto inner = lcb->locusCalc;
+        lcb->locusCalc = [this, ppC, qqC, inner](GeoLocus *L) {
+            std::vector<std::pair<double, double>> P;
+            if (!sweepSamples(L, ppC, qqC, P) || P.size() < 5) { L->pts.clear(); return; }
+            // 采样点本身就是轨迹（三次扫掠折线）——邻点直连即可，
+            // 拟合系数仅用于存在性判据（非二次即三次扫描口径）
+            L->pts.clear();
+            L->pts.reserve(P.size() * 2);
+            for (const auto &pt : P) { L->pts.push_back(pt.first); L->pts.push_back(pt.second); }
+        };
+        lcb->p = pp;
+        lcb->q = qq;
+        lcb->inputs = { pp, qq };
+        lcb->cmdName = "LocusEquation";
+        lcb->cmdArgs = { a[0], a[1] };
+        lcb->update();
+        made = std::move(first);
+        return true;
+    }
+
+    // 1.6.7 阶段四 Envelope(直线 l, 点 Q)：Q 为路径依附点，l 依赖 Q，返回
+    // 与 l 的直线族相切的包络曲线（上游 AlgoEnvelope 走证明机；数值口径：
+    // 包络点 = 相邻采样线的交点（l(t)∩l(t+dt) 当 dt→0 的极限）。近平行
+    // 跳过（包络跑向无穷远）。GeoLocus 采样折线出（渲染/拾取路径同 Locus）。
+    if (cmdLower == "envelope" && a.size() == 2) {
+        GeoLine *l = dynamic_cast<GeoLine *>(lookup(a[0]));
+        GeoPoint *qq = lookupPoint(a[1]);
+        if (!l || !qq) {
+            lastError = "Envelope 需要（直线, 路径依附点）且对象须已存在";
+            made = nullptr;
+            return true;
+        }
+        if (!qq->path) {
+            lastError = "Envelope 的第二参须为路径依附点（先让点附着到线段/直线/圆/锥曲线等）";
+            made = nullptr;
+            return true;
+        }
+        // l 须依赖 qq（直线随点动才有直线族）：inputs 链上查 qq
+        std::function<bool(GeoElement *, GeoPoint *)> dependsOn =
+            [&](GeoElement *e, GeoPoint *tgt) -> bool {
+            if (!e) return false;
+            for (GeoElement *d : e->inputs) {
+                if (!d) continue;
+                if (d == tgt) return true;
+                if (dependsOn(d, tgt)) return true;
+            }
+            return false;
+        };
+        if (!dependsOn(l, qq)) {
+            lastError = "Envelope 的直线须依赖第二参的点（点动线动才有直线族）";
+            made = nullptr;
+            return true;
+        }
+        auto lc = std::make_unique<GeoLocus>();
+        lc->p = nullptr;
+        lc->q = qq;
+        lc->inputs = { l, qq };
+        lc->cmdName = "Envelope";
+        lc->cmdArgs = { a[0], a[1] };
+        GeoLine *lC = l; GeoPoint *qqC = qq;
+        lc->locusCalc = [this, lC, qqC](GeoLocus *L) {
+            if (sweeping_) return;
+            double a0 = 0, b0 = 0;
+            if (!locusDomain(qqC->path, a0, b0)) { L->pts.clear(); return; }
+            const int N = 256;
+            const double savedT = qqC->pathParam;
+            std::vector<double> la(N), lb(N), lcV(N);
+            // 只按直线 l 的依赖闭包逐采样重算（含 Q），无关重对象不参与
+            std::vector<GeoElement *> chain;
+            std::set<GeoElement *> seenChain;
+            collectInputClosure(lC, chain, seenChain);
+            if (!seenChain.count(qqC)) collectInputClosure(qqC, chain, seenChain);
+            sweeping_ = true;
+            for (int i = 0; i < N; ++i) {
+                const double t = a0 + (b0 - a0) * (double)i / (double)(N - 1);
+                qqC->pathParam = t;
+                for (GeoElement *g : chain) g->update();
+                la[i] = lC->a; lb[i] = lC->b; lcV[i] = lC->c;
+            }
+            qqC->pathParam = savedT;
+            sweeping_ = false;
+            L->pts.clear();
+            L->pts.reserve((size_t)N * 2);
+            // 邻线交点：det=0（近平行）跳过——包络跑向无穷远
+            for (int i = 0; i + 1 < N; ++i) {
+                const double det = la[i] * lb[i + 1] - lb[i] * la[i + 1];
+                const double scale = std::max({
+                    std::fabs(la[i]), std::fabs(lb[i]), std::fabs(la[i + 1]),
+                    std::fabs(lb[i + 1]), 1e-30 });
+                if (std::fabs(det) < 1e-9 * scale * scale) continue;
+                const double x = (lcV[i] * lb[i + 1] - lb[i] * lcV[i + 1]) / det;
+                const double y = (la[i] * lcV[i + 1] - lcV[i] * la[i + 1]) / det;
+                if (std::isfinite(x) && std::isfinite(y)
+                    && std::fabs(x) <= 1e4 && std::fabs(y) <= 1e4) {
+                    L->pts.push_back(x);
+                    L->pts.push_back(y);
+                }
+            }
+            // 复位：本次扫掠只扰动了直线 l 的依赖链，链外对象未被触及、仍与
+            // savedT 一致；按链重算一遍即恢复，且不触发其他扫掠型对象的重入
+            for (GeoElement *g : chain) g->update();
+        };
+        lc->update();
+        made = std::move(lc);
         return true;
     }
 
@@ -23714,6 +25813,443 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         return true;
     }
 
+    // ========== 1.6.7 线代数 + CAS 符号族（第一阶段：线代 8 / Gröbner 3 / Laplace 2） ==========
+    // 数值线代统一走本文件顶部的 Lin* 工具（实矩阵；含复特征值给明确文案）。
+    // 产物为 GeoList（向量/矩阵/矩阵列表）或 GeoFunction（特征多项式，可绘制）。
+    // Gröbner/Laplace 为纯符号，经 giac 后端，产物为 GeoText。
+    auto buildNested = [](std::vector<LinMat> mats) -> std::unique_ptr<GeoList> {
+        auto out = std::make_unique<GeoList>();
+        out->ownSubs.clear();
+        out->subs.clear();
+        out->subPos.clear();
+        out->values.clear();
+        for (auto &mx : mats) {
+            auto sub = std::make_unique<GeoList>();
+            LinToGeo(mx, sub.get());
+            out->subs.push_back(sub.get());
+            out->ownSubs.push_back(std::move(sub));
+        }
+        // 嵌套列表口径（学 1734 行字面量构建）：values = 自身数值 + 子扁平
+        // 值顺序拼接；subPos[k] = 第 k 个子之前**自有值**个数（本处全为子，
+        // 恒 0）。曾用绝对偏移当 subPos，valueText 会把子矩阵扁平值当自有
+        // 元素重复输出（真机冒烟 {{J,P}} 显示成 "{{1,1},{0,1}},1,0,0,1,…"）
+        for (size_t k = 0; k < out->subs.size(); ++k) out->subPos.push_back(0);
+        for (auto *sp : out->subs) for (double v : sp->values) out->values.push_back(v);
+        return out;
+    };
+
+    // Eigenvalues(M) → 特征值列表（升序；实矩阵且特征值为实）
+    if (cmdLower == "eigenvalues" && a.size() == 1) {
+        bool litM = false;
+        GeoList *M = matrixArg(a[0], litM);
+        if (!M) { made = nullptr; return true; }
+        if (M->mrows != M->mcols) { lastError = "Eigenvalues 需要方阵"; made = nullptr; return true; }
+        LinMat A0 = LinFromGeo(M);
+        std::vector<double> reals; std::vector<CxVal> all; bool cx = false;
+        if (!LinEigenvalues(A0, reals, all, cx)) { lastError = "Eigenvalues 计算失败"; made = nullptr; return true; }
+        if (cx) { lastError = "Eigenvalues：矩阵含复特征值（当前仅支持实特征值）"; made = nullptr; return true; }
+        auto out = std::make_unique<GeoList>();
+        for (double v : reals) out->values.push_back(v);
+        out->cmdName = "Eigenvalues";
+        out->cmdArgs = { a[0] };
+        if (!litM) out->inputs = { M };
+        made = std::move(out);
+        return true;
+    }
+
+    // Eigenvectors(M) → 特征向量矩阵（列=特征向量，与升序特征值对应）
+    if (cmdLower == "eigenvectors" && a.size() == 1) {
+        bool litM = false;
+        GeoList *M = matrixArg(a[0], litM);
+        if (!M) { made = nullptr; return true; }
+        if (M->mrows != M->mcols) { lastError = "Eigenvectors 需要方阵"; made = nullptr; return true; }
+        LinMat A0 = LinFromGeo(M);
+        std::vector<double> reals; std::vector<CxVal> all; bool cx = false;
+        if (!LinEigenvalues(A0, reals, all, cx)) { lastError = "Eigenvectors 计算失败"; made = nullptr; return true; }
+        if (cx) { lastError = "Eigenvectors：矩阵含复特征值（当前仅支持实特征值）"; made = nullptr; return true; }
+        LinMat V; bool ok = false;
+        if (!LinEigenvectors(A0, V, ok) || !ok) {
+            lastError = "Eigenvectors：矩阵不可完全对角化（特征向量不足）"; made = nullptr; return true;
+        }
+        auto out = std::make_unique<GeoList>();
+        LinToGeo(V, out.get());
+        out->cmdName = "Eigenvectors";
+        out->cmdArgs = { a[0] };
+        if (!litM) out->inputs = { M };
+        made = std::move(out);
+        return true;
+    }
+
+    // JordanDiagonalization(M) → {J, P}：J 为 Jordan 标准形，P·J·P⁻¹ = A
+    if (cmdLower == "jordandiagonalization" && a.size() == 1) {
+        bool litM = false;
+        GeoList *M = matrixArg(a[0], litM);
+        if (!M) { made = nullptr; return true; }
+        if (M->mrows != M->mcols) { lastError = "JordanDiagonalization 需要方阵"; made = nullptr; return true; }
+        LinMat A0 = LinFromGeo(M);
+        LinMat P, J;
+        if (!LinJordan(A0, P, J)) {
+            std::vector<double> reals; std::vector<CxVal> all; bool cx = false;
+            LinEigenvalues(A0, reals, all, cx);
+            lastError = cx ? "JordanDiagonalization：矩阵含复特征值（当前仅支持实特征值）"
+                           : "JordanDiagonalization：无法构造广义特征向量链";
+            made = nullptr; return true;
+        }
+        auto out = buildNested({ J, P });
+        out->cmdName = "JordanDiagonalization";
+        out->cmdArgs = { a[0] };
+        if (!litM) out->inputs = { M };
+        made = std::move(out);
+        return true;
+    }
+
+    // LUDecomposition(M) → {P, L, U}：P·A = L·U（P 行置换阵）
+    if (cmdLower == "ludecomposition" && a.size() == 1) {
+        bool litM = false;
+        GeoList *M = matrixArg(a[0], litM);
+        if (!M) { made = nullptr; return true; }
+        if (M->mrows != M->mcols) { lastError = "LUDecomposition 需要方阵"; made = nullptr; return true; }
+        LinMat A0 = LinFromGeo(M);
+        LinMat P, L, U;
+        if (!LinLU(A0, P, L, U)) { lastError = "LUDecomposition：矩阵奇异（出现零主元）"; made = nullptr; return true; }
+        auto out = buildNested({ P, L, U });
+        out->cmdName = "LUDecomposition";
+        out->cmdArgs = { a[0] };
+        if (!litM) out->inputs = { M };
+        made = std::move(out);
+        return true;
+    }
+
+    // QRDecomposition(M) → {Q, R}：A = Q·R（Q 正交，R 上三角）
+    if (cmdLower == "qrdecomposition" && a.size() == 1) {
+        bool litM = false;
+        GeoList *M = matrixArg(a[0], litM);
+        if (!M) { made = nullptr; return true; }
+        LinMat A0 = LinFromGeo(M);
+        LinMat Q, R;
+        if (!LinQR(A0, Q, R)) { lastError = "QRDecomposition：矩阵为空"; made = nullptr; return true; }
+        auto out = buildNested({ Q, R });
+        out->cmdName = "QRDecomposition";
+        out->cmdArgs = { a[0] };
+        if (!litM) out->inputs = { M };
+        made = std::move(out);
+        return true;
+    }
+
+    // SVD(M) → {U, S, V}：A = U·S·Vᵀ（S 为对角奇异值矩阵）
+    if (cmdLower == "svd" && a.size() == 1) {
+        bool litM = false;
+        GeoList *M = matrixArg(a[0], litM);
+        if (!M) { made = nullptr; return true; }
+        LinMat A0 = LinFromGeo(M);
+        LinMat U, S, V;
+        if (!LinSVD(A0, U, S, V)) { lastError = "SVD：矩阵为空"; made = nullptr; return true; }
+        auto out = buildNested({ U, S, V });
+        out->cmdName = "SVD";
+        out->cmdArgs = { a[0] };
+        if (!litM) out->inputs = { M };
+        made = std::move(out);
+        return true;
+    }
+
+    // CharacteristicPolynomial(M) → 特征多项式 det(xI−M)，关于 x 的函数
+    if (cmdLower == "characteristicpolynomial" && a.size() == 1) {
+        bool litM = false;
+        GeoList *M = matrixArg(a[0], litM);
+        if (!M) { made = nullptr; return true; }
+        if (M->mrows != M->mcols) { lastError = "CharacteristicPolynomial 需要方阵"; made = nullptr; return true; }
+        LinMat A0 = LinFromGeo(M);
+        std::vector<double> coef;
+        if (!LinCharPolyCoef(A0, coef)) { lastError = "CharacteristicPolynomial 计算失败"; made = nullptr; return true; }
+        const std::string srcStr = LinPolySrc(coef);
+        Expr body; std::string perr;
+        if (!body.parse(srcStr, perr)) { lastError = "特征多项式无法解析: " + srcStr; made = nullptr; return true; }
+        auto fn = std::make_unique<GeoFunction>();
+        fn->src = srcStr;
+        fn->body = std::move(body);
+        fn->cmdName = "CharacteristicPolynomial";
+        fn->cmdArgs = { a[0] };
+        if (!litM) fn->inputs = { M };
+        made = std::move(fn);
+        return true;
+    }
+
+    // MinimalPolynomial(M) → 最小多项式，关于 x 的函数
+    if (cmdLower == "minimalpolynomial" && a.size() == 1) {
+        bool litM = false;
+        GeoList *M = matrixArg(a[0], litM);
+        if (!M) { made = nullptr; return true; }
+        if (M->mrows != M->mcols) { lastError = "MinimalPolynomial 需要方阵"; made = nullptr; return true; }
+        LinMat A0 = LinFromGeo(M);
+        std::vector<double> coef;
+        if (!LinMinPoly(A0, coef)) { lastError = "MinimalPolynomial 计算失败"; made = nullptr; return true; }
+        const std::string srcStr = LinPolySrc(coef);
+        Expr body; std::string perr;
+        if (!body.parse(srcStr, perr)) { lastError = "最小多项式无法解析: " + srcStr; made = nullptr; return true; }
+        auto fn = std::make_unique<GeoFunction>();
+        fn->src = srcStr;
+        fn->body = std::move(body);
+        fn->cmdName = "MinimalPolynomial";
+        fn->cmdArgs = { a[0] };
+        if (!litM) fn->inputs = { M };
+        made = std::move(fn);
+        return true;
+    }
+
+    // Gröbner 基：GroebnerLex / GroebnerDegRevLex / GroebnerLexDeg
+    // 语法（上游 Ggb2giac）：<多项式列表>{p1,p2,…}[, <变量列表>{x,y}]
+    // 序：plex / revlex / tdeg。产物为 GeoText（基多项式列表）。
+    if ((cmdLower == "groebnerlex" || cmdLower == "groebnerdegrevlex"
+         || cmdLower == "groebnerlexdeg")
+        && (a.size() == 1 || a.size() == 2)) {
+        const std::string order = cmdLower == "groebnerlex" ? "plex"
+                                : cmdLower == "groebnerdegrevlex" ? "revlex" : "tdeg";
+        if (a[0].size() < 2 || a[0].front() != '{' || a[0].back() != '}') {
+            lastError = "Groebner 需要多项式列表 {p1, p2, …}";
+            made = nullptr;
+            return true;
+        }
+        auto bracesToBracket = [](std::string s) {
+            for (char &c : s) { if (c == '{') c = '['; else if (c == '}') c = ']'; }
+            return s;
+        };
+        const std::string polys = bracesToBracket(a[0]);
+        std::string vars;
+        if (a.size() == 2) vars = bracesToBracket(a[1]);
+        else vars = "indets(" + polys + ")";
+        std::string res = CasCaseval("gbasis(" + polys + "," + vars + "," + order + ")");
+        if (res.rfind("error:", 0) == 0 || res.rfind("cas-not-ready:", 0) == 0) {
+            lastError = "Groebner CAS 求值失败: " + res;
+            made = nullptr;
+            return true;
+        }
+        // giac 输出 [p1,p2,…] → GGB 风格 {p1,p2,…}
+        std::string disp = res;
+        for (char &c : disp) { if (c == '[') c = '{'; else if (c == ']') c = '}'; }
+        const std::string ggbName = cmdLower == "groebnerlex" ? "GroebnerLex"
+                                  : cmdLower == "groebnerdegrevlex" ? "GroebnerDegRevLex"
+                                  : "GroebnerLexDeg";
+        auto t = std::make_unique<GeoText>();
+        t->segs.push_back({ true, disp });
+        t->update();   // 由 segs 拼 text；漏调用会让代数区值列空白（真机冒烟）
+        t->cmdName = ggbName;
+        t->cmdArgs = a;
+        made = std::move(t);
+        return true;
+    }
+
+    // Laplace / InverseLaplace：拉普拉斯变换 / 逆变换（giac 后端，产物 GeoText）
+    // 语法：Laplace(f[, 源变量[, 目标变量]])；单参自动识别源变量，目标默认 s
+    //（InverseLaplace 目标默认 t）。
+    if ((cmdLower == "laplace" || cmdLower == "inverselaplace")
+        && a.size() >= 1 && a.size() <= 3) {
+        const bool forward = (cmdLower == "laplace");
+        const char *fn = forward ? "laplace" : "ilaplace";
+        // 实参可为函数对象标签（取其定义原文）或内联表达式
+        std::string expr = a[0];
+        if (GeoFunction *gf = dynamic_cast<GeoFunction *>(lookup(a[0]))) {
+            if (!gf->src.empty()) expr = gf->src;
+        }
+        std::string srcVar, dstVar;
+        if (a.size() == 1) {
+            for (const char *c : { "t", "x", "u", "v", "w", "y", "z", "r", "s" }) {
+                if (HasIdent(expr, c)) { srcVar = c; break; }
+            }
+            if (srcVar.empty()) { lastError = (forward ? "Laplace" : "InverseLaplace") + std::string(" 需要含自变量的表达式"); made = nullptr; return true; }
+            dstVar = forward ? "s" : "t";
+            if (srcVar == dstVar) dstVar = forward ? "t" : "s";
+        } else if (a.size() == 2) {
+            srcVar = a[1];
+            dstVar = forward ? "s" : "t";
+            if (srcVar == dstVar) dstVar = forward ? "t" : "s";
+        } else {
+            srcVar = a[1];
+            dstVar = a[2];
+        }
+        const std::string call = std::string(fn) + "(" + expr + "," + srcVar + "," + dstVar + ")";
+        std::string res = CasCaseval(call);
+        if (res.rfind("error:", 0) == 0 || res.rfind("cas-not-ready:", 0) == 0) {
+            lastError = (forward ? "Laplace" : "InverseLaplace") + std::string(" CAS 求值失败: ") + res;
+            made = nullptr;
+            return true;
+        }
+        auto t = std::make_unique<GeoText>();
+        t->segs.push_back({ true, res });
+        t->update();   // 由 segs 拼 text；漏调用会让代数区值列空白（真机冒烟）
+        t->cmdName = forward ? "Laplace" : "InverseLaplace";
+        t->cmdArgs = a;
+        made = std::move(t);
+        return true;
+    }
+
+    // ========== 1.6.7 阶段二：求解收尾（数值/符号积分）+ 三角化简 ==========
+    // 取实参表达式原文：函数对象取其定义 src，否则用内联串（转 giac 口径）
+    auto casArgExpr = [&](const std::string &s) -> std::string {
+        if (GeoFunction *gf = dynamic_cast<GeoFunction *>(lookup(s)))
+            if (!gf->src.empty()) return GiacFromKernelSrc(gf->src);
+        return GiacFromKernelSrc(s);
+    };
+
+    // NIntegral(f, a, b)：定积分数值解（Simpson 1/3，512 段）→ 数值对象
+    if (cmdLower == "nintegral" && a.size() == 3) {
+        GeoFunction *f = resolveFunctionArg(a[0]);
+        if (!f) { lastError = "NIntegral 需要（函数, 下限, 上限）"; made = nullptr; return true; }
+        double lo = 0, hi = 0;
+        GeoNumeric *loN = dynamic_cast<GeoNumeric *>(lookup(a[1]));
+        GeoNumeric *hiN = dynamic_cast<GeoNumeric *>(lookup(a[2]));
+        bool ok = (loN != nullptr || numArg(a[1], lo)) && (hiN != nullptr || numArg(a[2], hi));
+        if (!ok) { lastError = "NIntegral 上下限须为数或数值对象"; made = nullptr; return true; }
+        auto n = std::make_unique<GeoNumeric>();
+        n->isFree = false;
+        n->visible = false;
+        GeoFunction *src = f;
+        GeoNumeric *A = loN, *B = hiN;
+        double l0 = lo, h0 = hi;
+        n->calc = [src, A, B, l0, h0]() {
+            double x0 = A ? A->value : l0;
+            double x1 = B ? B->value : h0;
+            if (x1 < x0) return -Simpson(src, x1, x0, 512);
+            return Simpson(src, x0, x1, 512);
+        };
+        n->cmd = "NIntegral(" + a[0] + ", " + a[1] + ", " + a[2] + ")";
+        n->cmdName = "NIntegral";
+        n->cmdArgs = { a[0], a[1], a[2] };
+        n->inputs = { f };
+        if (loN) n->inputs.push_back(loN);
+        if (hiN) n->inputs.push_back(hiN);
+        n->update();
+        made = std::move(n);
+        return true;
+    }
+
+    // IntegralSymbolic(f[, 变量])：符号不定积分（giac integrate）→ 函数/文本
+    if (cmdLower == "integralsymbolic" && (a.size() == 1 || a.size() == 2)) {
+        std::string expr = casArgExpr(a[0]);
+        std::string var;
+        if (a.size() == 2) var = a[1];
+        else if (HasIdent(expr, "x")) var = "x";
+        else {
+            for (const char *c : { "t", "u", "v", "w", "y", "z", "r", "s" })
+                if (HasIdent(expr, c)) { var = c; break; }
+        }
+        if (var.empty()) { lastError = "IntegralSymbolic 需要含自变量的表达式"; made = nullptr; return true; }
+        std::string res = CasCaseval("integrate(" + expr + "," + var + ")");
+        if (res.rfind("error:", 0) == 0 || res.rfind("cas-not-ready:", 0) == 0) {
+            lastError = "IntegralSymbolic CAS 求值失败: " + res;
+            made = nullptr;
+            return true;
+        }
+        // 去掉 giac 不定积分的积分常数项（返回形如 ...+c_1 / ...-c_2）：
+        // 与 GeoGebra Integral 无 +C 的口径一致，使结果可解析为函数。
+        {
+            auto isDig = [](char c) { return c >= '0' && c <= '9'; };
+            auto isSp = [](char c) { return c == ' ' || c == '\t'; };
+            size_t e = res.size();
+            while (e > 0 && isSp(res[e - 1])) --e;
+            size_t p = res.rfind("c_", e);
+            if (p != std::string::npos) {
+                size_t i = p + 2; bool dig = false, okc = true;
+                for (; i < e; ++i) {
+                    if (isDig(res[i])) dig = true;
+                    else if (!isSp(res[i])) { okc = false; break; }
+                }
+                if (okc && dig) {
+                    size_t j = p;
+                    while (j > 0 && isSp(res[j - 1])) --j;
+                    if (j > 0 && (res[j - 1] == '+' || res[j - 1] == '-')) {
+                        std::string tr = res.substr(0, j - 1);
+                        while (!tr.empty() && isSp(tr.back())) tr.pop_back();
+                        if (!tr.empty()) res = tr;
+                    }
+                }
+            }
+            // 去常数后化简，显示整洁且可稳定解析（如 2*x^2/2 → x^2）
+            std::string simp = CasCaseval("simplify(" + res + ")");
+            if (simp.rfind("error:", 0) != 0 && simp.rfind("cas-not-ready:", 0) != 0
+                && !simp.empty())
+                res = simp;
+        }
+        // 结果按 x 解析为函数（变量非 x 时先替换回 x），否则退化为文本
+        std::string parseSrc = (var == "x") ? res : ReplaceIdent(res, var, "x");
+        Expr body; std::string perr;
+        if (body.parse(parseSrc, perr) && body.containsX()) {
+            auto fn = std::make_unique<GeoFunction>();
+            fn->src = parseSrc;
+            fn->body = std::move(body);
+            fn->cmdName = "IntegralSymbolic";
+            fn->cmdArgs = a;
+            made = std::move(fn);
+            return true;
+        }
+        auto t = std::make_unique<GeoText>();
+        t->segs.push_back({ true, res });
+        t->update();
+        t->cmdName = "IntegralSymbolic";
+        t->cmdArgs = a;
+        made = std::move(t);
+        return true;
+    }
+
+    // TrigExpand / TrigCombine / TrigSimplify：三角展开/合并/化简（giac 后端）。
+    // 映射程序逐字对齐 上游 Ggb2giac.java 的 Trig*.1（"%0" 换为实参表达式），
+    // 结果按 x 解析为函数，否则退化为文本。
+    if ((cmdLower == "trigexpand" || cmdLower == "trigcombine"
+         || cmdLower == "trigsimplify") && a.size() == 1) {
+        const std::string expr = casArgExpr(a[0]);
+        std::string prog;
+        if (cmdLower == "trigexpand") {
+            prog = "[[[ggbsimparg0:=" + expr + "],[ggbsimpans:=0/0],"
+                   "[ggbsimpans:=tan2sincos(trigexpand(ggbsimparg0))],"
+                   "[ggbsimpans2:=tlin(ggbsimparg0)]],"
+                   "when(length(\"\"+ggbsimpans)>length(\"\"+ggbsimpans2),"
+                   "ggbsimpans,ggbsimpans2)][1]";
+        } else if (cmdLower == "trigcombine") {
+            prog = "[[[ggbtrigarg:=" + expr + "],"
+                   "[ggbsin:=tcollectsin(normal(ggbtrigarg))],"
+                   "[ggbcos:=tcollect(normal(ggbtrigarg))],"
+                   "[ggbtan:=tcollect(normal(tan2sincos(ggbtrigarg)))],"
+                   "[ggbsinlen:=length(\"\"+ggbsin)],[ggbcoslen:=length(\"\"+ggbcos)],"
+                   "[ggbtanlen:=length(\"\"+ggbtan)]],"
+                   "when(ggbcoslen<=ggbsinlen&&ggbcoslen<=ggbtanlen,ggbcos,"
+                   "when(ggbsinlen<=ggbtanlen,ggbsin,ggbtan))][1]";
+        } else {
+            prog = "[[[ggbtrigarg:=" + expr + "],"
+                   "[ggbsin:=trigsin(ggbtrigarg)],[ggbcos:=trigcos(ggbtrigarg)],"
+                   "[ggbtan:=trigtan(ggbtrigarg)],"
+                   "[ggbsinlen:=length(\"\"+ggbsin)],[ggbcoslen:=length(\"\"+ggbcos)],"
+                   "[ggbtanlen:=length(\"\"+ggbtan)]],"
+                   "when(ggbsinlen<=ggbcoslen&&ggbsinlen<=ggbtanlen,ggbsin,"
+                   "when(ggbcoslen<=ggbtanlen,ggbcos,ggbtan))][1]";
+        }
+        std::string res = CasCaseval(prog);
+        if (res.rfind("error:", 0) == 0 || res.rfind("cas-not-ready:", 0) == 0) {
+            const char *nm = cmdLower == "trigexpand" ? "TrigExpand"
+                           : cmdLower == "trigcombine" ? "TrigCombine" : "TrigSimplify";
+            lastError = std::string(nm) + " CAS 求值失败: " + res;
+            made = nullptr;
+            return true;
+        }
+        const char *ggbName = cmdLower == "trigexpand" ? "TrigExpand"
+                            : cmdLower == "trigcombine" ? "TrigCombine" : "TrigSimplify";
+        Expr body; std::string perr;
+        if (body.parse(res, perr) && body.containsX()) {
+            auto fn = std::make_unique<GeoFunction>();
+            fn->src = res;
+            fn->body = std::move(body);
+            fn->cmdName = ggbName;
+            fn->cmdArgs = a;
+            made = std::move(fn);
+            return true;
+        }
+        auto t = std::make_unique<GeoText>();
+        t->segs.push_back({ true, res });
+        t->update();
+        t->cmdName = ggbName;
+        t->cmdArgs = a;
+        made = std::move(t);
+        return true;
+    }
+
     // Identity(n) → n 阶单位矩阵
     if (cmdLower == "identity" && a.size() == 1) {
         double nv = 0;
@@ -24741,6 +27277,56 @@ void Kernel::recomputeAll()
     refreshSliderRefBounds();
     // 141包 轨迹追踪记录：全部重算落定后按位移阈值采样（trace 点）
     recordTraces();
+    // 1.6.8 子批四 动态属性：条件显隐 / 动态颜色（表达式按 label 现查求值，
+    // 只读数值不触发重算——无递归）
+    evalScriptedProps();
+}
+
+// 1.6.8 子批四：SetConditionToShowObject / SetDynamicColor 的重算尾部求值。
+// condShow=布尔对象 label（查无/非数值=保持现值）；dynR/G/B=0..255 分量
+// 表达式（任一分量求值失败保持现色），dynA=0..1 回写 lineOpacity 百分比。
+// 角引用出弧度值（angleRadian 会话，与表达式层同规）
+void Kernel::evalScriptedProps()
+{
+    const double angScale = angleRadian ? M_PI / 180.0 : 1.0;
+    auto ev = [&](const std::string &src, double &out) -> bool {
+        Expr e;
+        std::string err;
+        if (!e.parse(src, err, std::string(), true) || e.containsX()
+            || e.containsY()) {
+            return false;
+        }
+        out = e.evalResolved(0.0, [this, angScale](const std::string &nm) -> double {
+            GeoNumeric *n = dynamic_cast<GeoNumeric *>(lookup(nm));
+            if (!n) return NAN;
+            return n->value * (IsAngleValue(n) ? angScale : 1.0);
+        });
+        return std::isfinite(out);
+    };
+    for (auto &gp : geos_) {
+        GeoElement *g = gp.get();
+        if (!g->condShow.empty()) {
+            GeoNumeric *c = dynamic_cast<GeoNumeric *>(lookup(g->condShow));
+            if (c) g->visible = c->value != 0.0;
+        }
+        if (!g->dynR.empty()) {
+            double r = 0, gg = 0, b = 0;
+            if (ev(g->dynR, r) && ev(g->dynG, gg) && ev(g->dynB, b)) {
+                auto ch = [](double v) {
+                    int t = (int)std::lround(v);
+                    return t < 0 ? 0 : (t > 255 ? 255 : t);
+                };
+                g->color = GeoColor{ ch(r), ch(gg), ch(b) };
+            }
+            if (!g->dynA.empty()) {
+                double aa = 0;
+                if (ev(g->dynA, aa)) {
+                    int p = (int)std::lround(aa * 100.0);
+                    g->lineOpacity = p < 0 ? 0 : (p > 100 ? 100 : p);
+                }
+            }
+        }
+    }
 }
 
 void Kernel::refreshSliderRefBounds()
@@ -24801,6 +27387,8 @@ void Kernel::clearTraces()
 
 void Kernel::recordTraces()
 {
+    // StartRecord(false) 暂停期间不追加任何轨迹点（已有折线保留）
+    if (tracesPaused) return;
     const double eps = 1.0 / std::max(view.xscale, 1e-9);
     const double eps2 = eps * eps;
     for (auto &g : geos_) {
@@ -24893,32 +27481,71 @@ bool Kernel::locusDomain(GeoElement *path, double &a, double &b)
     return false;
 }
 
-// 142包 Locus 重采样：Q 沿路径参数全域扫掠，逐采样全构造序 update
-//（级联 P 的上游依赖链），采 P->(x,y) 进 pts。sweeping_ 挡住采样中嵌套
-// 触发的 Locus update；复位遍跳过本 Locus（防重入采样）。Q 的 pathParam
-// 采样后复位，P 及全部依赖回到真实位置
+// 依赖闭包：返回 e 及其全部上游 input（按构造序后序=拓扑序，inputs 先于 e）。
+// 扫掠逐采样只重算这一子链，避免把无关的重对象（如 Cubic 的网格 GeoLocus，
+// 单次约 201×201 采样点）在每一步重复重算导致主线程长时间阻塞。
+static void collectInputClosure(GeoElement *e,
+                                std::vector<GeoElement *> &order,
+                                std::set<GeoElement *> &seen)
+{
+    if (!e || !seen.insert(e).second) return;
+    for (GeoElement *d : e->inputs) collectInputClosure(d, order, seen);
+    order.push_back(e);
+}
+
+// 142包 Locus 重采样：Q 沿路径参数全域扫掠，采 P->(x,y) 进 pts。
+// 1.6.8 遗留①：改走 sweepSamples（逐采样只重算 P 的依赖闭包、复位只重算该链），
+// 不再每采样全 geos_ update——消除「Cubic 等重 GeoLocus 共存时每采样重算其
+// 40 万次 pow」的主线程阻塞隐患（与阶段四修复同口径，已验证）。采样语义与
+// 旧全量实现逐点等价（p->x/p->y 序列不变），仅去掉无关对象的重算。
 void Kernel::updateLocus(GeoLocus *L)
 {
     if (sweeping_ || !L || !L->p || !L->q || !L->q->path) return;
-    double a = 0, b = 0;
-    if (!locusDomain(L->q->path, a, b)) return;
-    const int N = 128;
-    const double savedT = L->q->pathParam;
+    std::vector<std::pair<double, double>> out;
+    if (!sweepSamples(static_cast<GeoElement *>(L), L->p, L->q, out)) return;
     L->pts.clear();
-    L->pts.reserve((size_t)N * 2);
+    L->pts.reserve(out.size() * 2);
+    for (const auto &pr : out) {
+        L->pts.push_back(pr.first);
+        L->pts.push_back(pr.second);
+    }
+}
+
+// 1.6.7 阶段四 LocusEquation/Envelope 公用扫掠：与 updateLocus 同机制
+//（pathParam 全域采样、逐采样全构造序 update 级联、sweeping_ 防重入），
+// 但把 P 的采样点回传调用方（拟合 / 包络交点）而非直接填折线。
+// owner=发起本次扫掠的对象（复位遍跳过，防嵌套重算）
+bool Kernel::sweepSamples(GeoElement *owner, GeoPoint *p, GeoPoint *q,
+                          std::vector<std::pair<double, double>> &out)
+{
+    out.clear();
+    if (sweeping_ || !p || !q || !q->path) return false;
+    double a = 0, b = 0;
+    if (!locusDomain(q->path, a, b)) return false;
+    const int N = 128;
+    const double savedT = q->pathParam;
+    out.reserve((size_t)N);
+    // 只按 P 的依赖闭包逐采样重算（含 Q）；无关重对象不参与，防主线程卡死
+    std::vector<GeoElement *> chain;
+    std::set<GeoElement *> seenChain;
+    collectInputClosure(p, chain, seenChain);
+    if (!seenChain.count(q)) collectInputClosure(q, chain, seenChain);
     sweeping_ = true;
     for (int i = 0; i < N; ++i) {
         const double t = a + (b - a) * (double)i / (double)(N - 1);
-        L->q->pathParam = t;
-        for (auto &g : geos_) g->update();
-        L->pts.push_back(L->p->x);
-        L->pts.push_back(L->p->y);
+        q->pathParam = t;
+        for (GeoElement *g : chain) g->update();
+        out.push_back({p->x, p->y});
     }
-    L->q->pathParam = savedT;
+    q->pathParam = savedT;
     sweeping_ = false;
-    for (auto &g : geos_) {
-        if (g.get() != static_cast<GeoElement *>(L)) g->update();
-    }
+    // 复位：本次扫掠只扰动过 P 的依赖链（Q 位置 + 链内中间量），链外对象
+    // 从未被 update 触及、仍与 savedT 一致；故仅按链重算一遍即回到真实状态。
+    // 这同时避免把其他扫掠型对象（LocusEquation/Envelope 互为下游）拉进
+    // 复位重算造成相互重入递归（原「全量复位」会栈溢出）。
+    for (GeoElement *g : chain) g->update();
+    (void)owner;
+    return true;
 }
 
 // 1.0.7.1 函数值表「显示点」叠加层：解析 "f:0,1,2;g:0,1"（列标签:x 序列）。
@@ -25256,6 +27883,7 @@ GeoImage *Kernel::pickImage(double px, double py)
 void Kernel::moveImage(GeoImage *im, double wx, double wy)
 {
     if (!im || !im->isFree) return;
+    if (im->fixed) return;   // 1.6.8 子批四 SetFixed
     im->x = wx;
     im->y = wy;
     // 173包 冒烟修正：拖动后同步 cmdArgs（代数区定义列与旧重放口径一致）
@@ -25434,6 +28062,7 @@ void Kernel::lowerLayer(GeoElement *g)
 void Kernel::movePoint(GeoPoint *p, double wx, double wy)
 {
     if (!p) return;
+    if (p->fixed) return;   // 1.6.8 子批四 SetFixed：固定点拒绝拖动
     if (p->path) {
         // 四十五包：路径依附点拖动 = 指针位置投影落轨（出界端点钳位、
         // 圆按角度连续 unwrap），参数变了重算依随对象
@@ -25480,6 +28109,7 @@ GeoPoint *Kernel::pickPoint3D(double px, double py, double *outD)
 void Kernel::movePoint3D(GeoPoint *p, double dxPx, double dyPx)
 {
     if (!p || !p->is3D) return;
+    if (p->fixed) return;   // 1.6.8 子批四 SetFixed
     if (!p->isFree || p->path) return;
     double wx, wy, wz;
     view3d.dragDelta(dxPx, dyPx, wx, wy, wz);
@@ -25567,6 +28197,7 @@ GeoElement *Kernel::pickDrag3D(double px, double py)
 void Kernel::moveObject3D(GeoElement *g, double dxPx, double dyPx)
 {
     if (!canDragObject3D(g)) return;
+    if (g->fixed) return;   // 1.6.8 子批四 SetFixed
     double wx, wy, wz;
     view3d.dragDelta(dxPx, dyPx, wx, wy, wz);
     if (!std::isfinite(wx) || !std::isfinite(wy) || !std::isfinite(wz)) return;
@@ -27137,6 +29768,7 @@ GeoNumeric *Kernel::pickSliderHandle(double px, double py)
 void Kernel::dragSliderTo(GeoNumeric *n, double px)
 {
     if (!n) return;
+    if (n->fixed) return;   // 1.6.8 子批四 SetFixed：固定滑动条拒绝拖动
     const double us = view.uiScale;
     const double TL = 140.0 * us;
     double t = (px - n->sx) / TL;
@@ -27565,6 +30197,21 @@ static void CopyGeoState(GeoElement *dst, GeoElement *src)
     dst->cmdName = src->cmdName;
     dst->cmdArgs = src->cmdArgs;
     dst->cmdIndex = src->cmdIndex;
+    // 1.6.8 子批四 样式/脚本族随重定义迁移（与颜色/线宽同口径）
+    dst->fixed = src->fixed;
+    dst->labelVisible = src->labelVisible;
+    dst->labelMode = src->labelMode;
+    dst->caption = src->caption;
+    dst->lineStyleType = src->lineStyleType;
+    dst->lineOpacity = src->lineOpacity;
+    dst->deco = src->deco;
+    dst->tooltipMode = src->tooltipMode;
+    dst->fillImage = src->fillImage;
+    dst->dynR = src->dynR;
+    dst->dynG = src->dynG;
+    dst->dynB = src->dynB;
+    dst->dynA = src->dynA;
+    dst->condShow = src->condShow;
     if (dst->type() == src->type()) {
         switch (dst->type()) {
         case GeoType::Point: {
@@ -27577,6 +30224,7 @@ static void CopyGeoState(GeoElement *dst, GeoElement *src)
             d->isFree = s->isFree;
             d->calc = s->calc;
             d->pointSize = s->pointSize;
+            d->pointStyle = s->pointStyle;   // 1.6.8 子批四 SetPointStyle
             d->isComplex = s->isComplex;   // 143包 复数标记随重定义迁移
             d->src = s->src;               // 148包 表达式复数点原文迁移
             // 四十五包：路径依附状态随重定义迁移（重定义为坐标=脱离，
@@ -29416,8 +32064,7 @@ void Kernel::appendConic2Plot(const GeoConic2 &cn, std::vector<DrawCmd> &out,
     lb.color = ObjectColor(cn.color, darkTheme);
     lb.pts = { static_cast<float>(view.px(cn.cx) - rs * 0.5),
                static_cast<float>(view.py(cn.cy) - rs * 0.85 + 14 * view.uiScale) };
-    lb.text = cn.label;
-    out.push_back(lb);
+    if (LabelCmdText(&cn, cn.label, lb.text))     out.push_back(lb);
 }
 
 void Kernel::appendFunctionPlot(const GeoFunction &f, std::vector<DrawCmd> &out,
@@ -29580,6 +32227,82 @@ static void AppendDashSegs(const std::vector<float> &pts, double on, double off,
                 phase = dashOn ? on : off;
             }
         }
+    }
+}
+
+// 1.6.8 子批四 线型/线透明度帧后处理（render/render3D 对象段收尾调用）：
+// - lineOpacity < 100：#RRGGBB 描边色转 rgba()（填充色本就走 rgba 不动；
+//   选中 halo 色非 # 开头自然跳过）
+// - lineStyleType > 0：描边类指令（Polyline/Segment/CirclePix/Arc）按
+//   (on,off) 像素切虚线段转 MultiSeg（复用 AppendDashSegs，帧协议不变）。
+//   lineWidth ≥ 6 的指令是选中 halo 命中带（thickness/3+8·uiScale），跳过；
+//   点对象不发描边主笔（点样式标记不参与线型），由 op 判别自然排除
+static void ApplyStrokeStyle(std::vector<DrawCmd> &out, size_t from)
+{
+    for (size_t i = from; i < out.size(); ++i) {
+        DrawCmd &c = out[i];
+        const GeoElement *g = c.owner;
+        if (!g) continue;
+        if (g->lineOpacity < 100 && c.color.size() == 7 && c.color[0] == '#') {
+            auto hv = [](char ch) -> int {
+                if (ch >= '0' && ch <= '9') return ch - '0';
+                if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+                if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+                return 0;
+            };
+            const int r = hv(c.color[1]) * 16 + hv(c.color[2]);
+            const int gg = hv(c.color[3]) * 16 + hv(c.color[4]);
+            const int b = hv(c.color[5]) * 16 + hv(c.color[6]);
+            char buf[40];
+            snprintf(buf, sizeof(buf), "rgba(%d,%d,%d,%.2f)", r, gg, b,
+                     g->lineOpacity / 100.0);
+            c.color = buf;
+        }
+        if (g->lineStyleType == 0 || c.lineWidth >= 6.0f) continue;
+        if (c.op != DrawOp::Polyline && c.op != DrawOp::Segment
+            && c.op != DrawOp::CirclePix && c.op != DrawOp::Arc) {
+            continue;
+        }
+        // 索引→(on,off) 像素（上游 LINE_TYPE 语义近似：1 长虚 2 短虚 3 点线
+        // 4 点划；uiScale 随物理尺寸）
+        const double us = 1.0;   // on/off 已按 lineWidth 同物理系（见调用侧）
+        double on = 0, off = 0;
+        switch (g->lineStyleType) {
+        case 1: on = 12 * us; off = 6 * us; break;
+        case 2: on = 6 * us; off = 4 * us; break;
+        case 3: on = 2 * us; off = 3 * us; break;
+        default: on = 8 * us; off = 4 * us; break;   // 4 点划（近似）
+        }
+        std::vector<float> poly;
+        if (c.op == DrawOp::CirclePix && c.pts.size() >= 3) {
+            // 圆 → 72 段折线再切虚线
+            const double cx = c.pts[0], cy = c.pts[1], r = c.pts[2];
+            const int N = 72;
+            for (int k = 0; k <= N; ++k) {
+                const double th = 2.0 * M_PI * k / N;
+                poly.push_back((float)(cx + r * std::cos(th)));
+                poly.push_back((float)(cy + r * std::sin(th)));
+            }
+        } else if (c.op == DrawOp::Arc && c.pts.size() >= 5) {
+            // 弧 → 48 段折线（canvas 弧度口径）
+            const double cx = c.pts[0], cy = c.pts[1], r = c.pts[2];
+            const double a0 = c.pts[3], a1 = c.pts[4];
+            const int N = 48;
+            for (int k = 0; k <= N; ++k) {
+                const double th = a0 + (a1 - a0) * k / N;
+                poly.push_back((float)(cx + r * std::cos(th)));
+                poly.push_back((float)(cy + r * std::sin(th)));
+            }
+        } else {
+            poly = c.pts;
+        }
+        DrawCmd d;
+        d.op = DrawOp::MultiSeg;
+        d.color = c.color;
+        d.lineWidth = c.lineWidth;
+        d.owner = c.owner;   // 替换指令保持对象标（rgba 改色在原地不丢）
+        AppendDashSegs(poly, on, off, d.pts);
+        if (d.pts.size() >= 4) c = std::move(d);
     }
 }
 
@@ -30589,8 +33312,21 @@ void Kernel::render(std::vector<DrawCmd> &out)
                      [](const GeoElement *a, const GeoElement *b) {
                          return a->layer < b->layer;
                      });
+    // 1.6.8 子批四 构造步协议（SetConstructionStep）：只显示构造步 ≤ showStep
+    // 的对象（构造步 = geos_ 下标 + 1，与 ConstructionStep 命令同口径）。
+    // drawOrder 重排过，按指针集判
+    std::set<const GeoElement *> stepVis;
+    if (showStep != INT_MAX) {
+        const size_t lim = (size_t)std::max(0, showStep);
+        for (size_t i = 0; i < geos_.size() && i < lim; ++i) {
+            stepVis.insert(geos_[i].get());
+        }
+    }
     for (GeoElement *g : drawOrder) {
         if (!g->visible) continue;
+        if (showStep != INT_MAX && stepVis.find(g) == stepVis.end()) continue;
+        // 1.6.8 子批四：帧内打标（线型/线透明度后处理用）
+        const size_t cmdFirst = out.size();
         switch (g->type()) {
         case GeoType::Point: {
             GeoPoint *p = static_cast<GeoPoint *>(g);
@@ -30606,19 +33342,25 @@ void Kernel::render(std::vector<DrawCmd> &out)
                 ring.pts = { (float)cx, (float)cy, (float)((p->pointSize + 6) * view.uiScale) };
                 out.push_back(ring);
             }
-            DrawCmd d;
-            d.op = DrawOp::FillCircle;
-            d.color = ObjectColor(p->color, darkTheme);
-            d.pts = { (float)cx, (float)cy, (float)(p->pointSize * view.uiScale) };
-            out.push_back(d);
+            // 1.6.8 子批四 SetPointStyle：标记几何走 PointMarker（2D/3D 共用）
+            {
+                const double us = view.uiScale;
+                const double r = p->pointSize * us;
+                DrawCmd d;
+                d.op = PointMarker(p->pointStyle, cx, cy, r, us, d.pts);
+                d.color = ObjectColor(p->color, darkTheme);
+                if (d.op == DrawOp::MultiSeg || d.op == DrawOp::CirclePix) {
+                    d.lineWidth = 2.0f * (float)us;
+                }
+                out.push_back(d);
+            }
             // 标签：点右上方（上游 DrawPoint: xLabel=px+4, yLabel=py-2*pointSize）
             double us = view.uiScale;
             DrawCmd lb;
             lb.op = DrawOp::Text;
             lb.color = ObjectColor(p->color, darkTheme);
             lb.pts = { (float)(cx + 4 * us), (float)(cy - 2 * p->pointSize * us - 2 * us) };
-            lb.text = p->label;
-            out.push_back(lb);
+            if (LabelCmdText(p, p->label, lb.text)) out.push_back(lb);
             break;
         }
         case GeoType::Locus: {
@@ -30758,8 +33500,7 @@ void Kernel::render(std::vector<DrawCmd> &out)
             } else {
                 lb.pts = { (float)mx, (float)(my + 16 * us) };
             }
-            lb.text = s->label;
-            out.push_back(lb);
+            if (LabelCmdText(s, s->label, lb.text))             out.push_back(lb);
             break;
         }
         case GeoType::Line: {
@@ -30833,8 +33574,7 @@ void Kernel::render(std::vector<DrawCmd> &out)
             lb.op = DrawOp::Text;
             lb.color = ObjectColor(c->color, darkTheme);
             lb.pts = { (float)(geo.x - geo.r * 0.5), (float)(geo.y - geo.r * 0.85 + 14 * view.uiScale) };
-            lb.text = c->label;
-            out.push_back(lb);
+            if (LabelCmdText(c, c->label, lb.text))             out.push_back(lb);
             break;
         }
         case GeoType::Ray: {
@@ -30923,8 +33663,7 @@ void Kernel::render(std::vector<DrawCmd> &out)
             lb.color = d.color;
             lb.pts = { (float)(0.5 * (x1 + x2) + 6 * view.uiScale),
                        (float)(0.5 * (y1 + y2) - 6 * view.uiScale) };
-            lb.text = v->label;
-            out.push_back(lb);
+            if (LabelCmdText(v, v->label, lb.text))             out.push_back(lb);
             break;
         }
         case GeoType::Polygon: {
@@ -30971,8 +33710,7 @@ void Kernel::render(std::vector<DrawCmd> &out)
             lb.op = DrawOp::Text;
             lb.color = ObjectColor(GeoColor{0, 0, 0}, darkTheme);
             lb.pts = { (float)(gx / n), (float)(gy / n) };
-            lb.text = pg->label;
-            out.push_back(lb);
+            if (LabelCmdText(pg, pg->label, lb.text))             out.push_back(lb);
             break;
         }
         case GeoType::Function: {
@@ -31042,8 +33780,7 @@ void Kernel::render(std::vector<DrawCmd> &out)
             lb.color = d.color;
             lb.pts = { (float)(bx + cos(wm) * (R + 14 * view.uiScale)),
                        (float)(by - sin(wm) * (R + 14 * view.uiScale)) };
-            lb.text = FormatNum(ga->value) + "°";
-            out.push_back(lb);
+            if (LabelCmdText(ga, FormatNum(ga->value) + "°", lb.text))             out.push_back(lb);
             break;
         }
         case GeoType::Numeric: {
@@ -31147,8 +33884,7 @@ void Kernel::render(std::vector<DrawCmd> &out)
                                             * (R2 + 14 * view.uiScale)),
                                     (float)(by - sin(wm)
                                             * (R2 + 14 * view.uiScale)) };
-                                lb2.text = FormatNum(n->value) + "°";
-                                out.push_back(lb2);
+                                if (LabelCmdText(n, FormatNum(n->value) + "°", lb2.text))                                 out.push_back(lb2);
                             }
                         }
                     }
@@ -31242,6 +33978,14 @@ void Kernel::render(std::vector<DrawCmd> &out)
             d.color = ObjectColor(t->color, darkTheme);
             d.pts = { (float)view.px(t->x), (float)view.py(t->y), styleBits, scale100 };
             d.text = t->text;
+            // 1.6.8 子批四 SetBackgroundColor：文本背景衬先画（'b' 指令，
+            // 绘制端 measureText 量宽画底矩形；pts/text 与正文指令同构）
+            if (t->hasBg) {
+                DrawCmd bgc = d;
+                bgc.op = DrawOp::TextBg;
+                bgc.color = ColorHex(t->bg);
+                out.push_back(bgc);
+            }
             if (t->selected) {
                 // 选中特效：TextHalo 底衬（纯文本=描边光晕；LaTeX 文本=绘制端
                 // 按排版盒画圆角底衬——原文描边会把 LaTeX 源码画出来）
@@ -31275,6 +34019,9 @@ void Kernel::render(std::vector<DrawCmd> &out)
         case GeoType::Curve3:   // 1.2.0.6 空间曲线只在 render3D 绘制
             break;
         }
+        // 1.6.8 子批四：本对象段指令打标 + 线型/线透明度后处理
+        for (size_t ci = cmdFirst; ci < out.size(); ++ci) out[ci].owner = g;
+        ApplyStrokeStyle(out, cmdFirst);
     }
 
     // 1.0.7.1 函数值表「显示点」叠加层（对象层之上，不可拾取）
@@ -31517,6 +34264,15 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
     const std::string selRing = darkTheme ? "#8FB6FF" : "#007DFF";
     const double us = V.uiScale;
 
+    // 1.6.8 子批四 构造步协议（SetConstructionStep）：3D 帧同 2D 口径过滤
+    std::set<const GeoElement *> stepVis3;
+    if (showStep != INT_MAX) {
+        const size_t lim = (size_t)std::max(0, showStep);
+        for (size_t i = 0; i < geos_.size() && i < lim; ++i) {
+            stepVis3.insert(geos_[i].get());
+        }
+    }
+
     // 视口裁剪矩形（外扩 24px 缓冲）
     const double xmn = -24, ymn = -24, xmx = V.width + 24, ymx = V.height + 24;
 
@@ -31688,7 +34444,8 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
 
     std::vector<Occ3> occs;
     for (auto &g : geos_) {
-        if (!g->visible || g->type() != GeoType::Plane) continue;
+        if (!g->visible || !stepVis3OK(stepVis3, g.get())
+            || g->type() != GeoType::Plane) continue;
         GeoPlane *pl = static_cast<GeoPlane *>(g.get());
         const double nl = sqrt(pl->a * pl->a + pl->b * pl->b + pl->c * pl->c);
         if (!(nl > 1e-12) || pl->fillAlpha < 0.02) continue;
@@ -31715,7 +34472,7 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
     // 1.1.0.3 球/圆柱实体遮挡体（fillAlpha>0.003；解析判据入 veilAt /
     // drawSplitSeg 拆点）
     for (auto &g : geos_) {
-        if (!g->visible) continue;
+        if (!g->visible || !stepVis3OK(stepVis3, g.get())) continue;
         if (g->type() == GeoType::Sphere) {
             GeoSphere *sp = static_cast<GeoSphere *>(g.get());
             if (sp->fillAlpha < 0.003) continue;
@@ -31763,7 +34520,8 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
     }
     // 1.1.0.4 曲面遮挡体：20×20 格片（投影像素多边形 + 平均深度 + fillAlpha）
     for (auto &g : geos_) {
-        if (!g->visible || g->type() != GeoType::Surface) continue;
+        if (!g->visible || !stepVis3OK(stepVis3, g.get())
+            || g->type() != GeoType::Surface) continue;
         GeoSurface *sf = static_cast<GeoSurface *>(g.get());
         if (sf->fillAlpha < 0.003 || !sf->definable()) continue;
         if (sf->parametric && (!(sf->u1 > sf->u0) || !(sf->v1 > sf->v0)
@@ -31849,7 +34607,8 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
     }
     // 1.1.0.5 圆锥实体遮挡体（解析：角域二次 × 轴向带）
     for (auto &g : geos_) {
-        if (!g->visible || g->type() != GeoType::Cone) continue;
+        if (!g->visible || !stepVis3OK(stepVis3, g.get())
+            || g->type() != GeoType::Cone) continue;
         GeoCone *cn = static_cast<GeoCone *>(g.get());
         if (cn->fillAlpha < 0.003) continue;
         double r = cn->radiusNum ? cn->radiusNum->value : cn->radius;
@@ -31879,7 +34638,8 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
     // 凸面精确；不落 CubeClipPlane——面片本就有限）。veilAt / veilAtEx /
     // drawSplitSeg 的平面 fall-through 分支（kind≠1/2/3/4）自动接管
     for (auto &g : geos_) {
-        if (!g->visible || g->type() != GeoType::Solid) continue;
+        if (!g->visible || !stepVis3OK(stepVis3, g.get())
+            || g->type() != GeoType::Solid) continue;
         GeoSolid *sd = static_cast<GeoSolid *>(g.get());
         if (sd->fillAlpha < 0.02 || !sd->defined()) continue;
         for (const auto &f : sd->faces) {
@@ -32799,7 +35559,7 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
         return any;
     };
     for (auto &g : geos_) {
-        if (!g->visible) continue;
+        if (!g->visible || !stepVis3OK(stepVis3, g.get())) continue;
         switch (g->type()) {
         case GeoType::Surface: {
             GeoSurface *sf = static_cast<GeoSurface *>(g.get());
@@ -32842,9 +35602,12 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
             const double cov = (bx1 > bx0 && by1 > by0)
                 ? (bx1 - bx0) * (by1 - by0) / area : 0.0;
             int S = cov > 0.5 ? 1 : (cov > 0.15 ? 2 : (cov > 0.04 ? 4 : 8));
+            // 1.6.8 子批四 SetLevelOfDetail=SPEED：抽稀步幅加倍（四边形数再降 4 倍）
+            if (!sf->lodQuality) S *= 2;
             if (S * 4 > N) {
                 S = N / 4;
             }
+            if (S < 1) S = 1;
             // 四边形深度排序（远→近画家序）+ 法向光照（LOD 步幅 S 抽稀：
             // 角点取缓存网格 stride 格，末行/列钳到 N——S 不整除 N 时
             // 远角恒取 N（防越界；末端四边形略宽，同边界描线口径）
@@ -32944,8 +35707,7 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
                 proj(D, D, std::isfinite(lvz) ? lvz : 0.0, lpx, lpy);
             }
             lb.pts = { (float)(lpx + 6 * us), (float)lpy };
-            lb.text = sf->label;
-            labelList.push_back(lb);
+            if (LabelCmdText(sf, sf->label, lb.text))             labelList.push_back(lb);
             break;
         }
         case GeoType::Plane: {
@@ -32998,8 +35760,7 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
             double lpx2, lpy2;
             proj(cx2 / npts, cy2 / npts, cz2 / npts, lpx2, lpy2);
             lb.pts = { (float)(lpx2 + 6 * us), (float)lpy2 };
-            lb.text = pl->label;
-            labelList.push_back(lb);
+            if (LabelCmdText(pl, pl->label, lb.text))             labelList.push_back(lb);
             break;
         }
         case GeoType::Circle3: {
@@ -33055,8 +35816,7 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
             lb.op = DrawOp::Text;
             lb.color = cCol;
             lb.pts = { (float)(labX + 6 * us), (float)(labY - 6 * us) };
-            lb.text = c3->label;
-            labelList.push_back(lb);
+            if (LabelCmdText(c3, c3->label, lb.text))             labelList.push_back(lb);
             break;
         }
         case GeoType::Curve3: {
@@ -33084,8 +35844,7 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
             lb.op = DrawOp::Text;
             lb.color = vCol;
             lb.pts = { (float)(labX + 6 * us), (float)(labY - 6 * us) };
-            lb.text = cv3->label;
-            labelList.push_back(lb);
+            if (LabelCmdText(cv3, cv3->label, lb.text))             labelList.push_back(lb);
             break;
         }
         case GeoType::Text: {
@@ -33101,6 +35860,13 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
             d3.color = ObjectColor(t3->color, darkTheme);
             d3.pts = { (float)(ppx3 + 6 * us), (float)(ppy3 - 6 * us) };
             d3.text = t3->text;
+            // 1.6.8 子批四 SetBackgroundColor：3D 文本同款背景衬
+            if (t3->hasBg) {
+                DrawCmd bgc = d3;
+                bgc.op = DrawOp::TextBg;
+                bgc.color = ColorHex(t3->bg);
+                labelList.push_back(bgc);
+            }
             labelList.push_back(d3);
             break;
         }
@@ -33140,8 +35906,7 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
                 lb1.op = DrawOp::Text;
                 lb1.color = cnCol;
                 lb1.pts = { (float)(lx1 + 6 * us), (float)(ly1 - 6 * us) };
-                lb1.text = cn->label;
-                labelList.push_back(lb1);
+                if (LabelCmdText(cn, cn->label, lb1.text))                 labelList.push_back(lb1);
                 break;
             }
             if (cn->kind == 5) {
@@ -33183,8 +35948,7 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
                 lb1.op = DrawOp::Text;
                 lb1.color = cnCol;
                 lb1.pts = { (float)(lx1 + 6 * us), (float)(ly1 - 6 * us) };
-                lb1.text = cn->label;
-                labelList.push_back(lb1);
+                if (LabelCmdText(cn, cn->label, lb1.text))                 labelList.push_back(lb1);
                 break;
             }
             const void *srcSolid = nullptr;
@@ -33278,8 +36042,7 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
                 proj(cn->cx + cn->ux, cn->cy + cn->uy, cn->cz + cn->uz,
                      lpx2, lpy2);
                 lb2.pts = { (float)(lpx2 + 6 * us), (float)(lpy2 - 6 * us) };
-                lb2.text = cn->label;
-                labelList.push_back(lb2);
+                if (LabelCmdText(cn, cn->label, lb2.text))                 labelList.push_back(lb2);
                 break;
             }
             const int NC = 64;
@@ -33307,8 +36070,7 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
             lb3.op = DrawOp::Text;
             lb3.color = cnCol;
             lb3.pts = { (float)(labX2 + 6 * us), (float)(labY2 - 6 * us) };
-            lb3.text = cn->label;
-            labelList.push_back(lb3);
+            if (LabelCmdText(cn, cn->label, lb3.text))             labelList.push_back(lb3);
             break;
         }
         case GeoType::Polygon: {
@@ -33367,8 +36129,7 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
             double lpx3, lpy3;
             proj(gx / n, gy / n, gz / n, lpx3, lpy3);
             lb.pts = { (float)(lpx3 + 6 * us), (float)lpy3 };
-            lb.text = pg->label;
-            labelList.push_back(lb);
+            if (LabelCmdText(pg, pg->label, lb.text))             labelList.push_back(lb);
             break;
         }
         case GeoType::Solid: {
@@ -33448,8 +36209,7 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
             double lpx, lpy;
             proj(gx, gy, gz, lpx, lpy);
             lb.pts = { (float)(lpx + 6 * us), (float)lpy };
-            lb.text = sd->label;
-            labelList.push_back(lb);
+            if (LabelCmdText(sd, sd->label, lb.text))             labelList.push_back(lb);
             break;
         }
         case GeoType::Sphere: {
@@ -33561,8 +36321,7 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
             double lpx, lpy;
             proj(cx, cy, cz + r, lpx, lpy);
             lb.pts = { (float)(lpx + 6 * us), (float)(lpy - 6 * us) };
-            lb.text = sp->label;
-            labelList.push_back(lb);
+            if (LabelCmdText(sp, sp->label, lb.text))             labelList.push_back(lb);
             break;
         }
         case GeoType::Cylinder: {
@@ -33725,8 +36484,7 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
             double lpx, lpy;
             proj((ax + bx) / 2 + r, (ay + by) / 2, (az + bz) / 2, lpx, lpy);
             lb.pts = { (float)(lpx + 6 * us), (float)lpy };
-            lb.text = cy->label;
-            labelList.push_back(lb);
+            if (LabelCmdText(cy, cy->label, lb.text))             labelList.push_back(lb);
             break;
         }
         case GeoType::Cone: {
@@ -33885,8 +36643,7 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
             double lpx, lpy;
             proj(ax, ay, az, lpx, lpy);
             lb.pts = { (float)(lpx + 6 * us), (float)(lpy - 6 * us) };
-            lb.text = cn->label;
-            labelList.push_back(lb);
+            if (LabelCmdText(cn, cn->label, lb.text))             labelList.push_back(lb);
             break;
         }
         default:
@@ -33932,8 +36689,7 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
             lb.op = DrawOp::Text;
             lb.color = ObjectColor(ry->color, darkTheme);
             lb.pts = { (float)(x1 + 6 * us), (float)(y1 - 6 * us) };
-            lb.text = ry->label;
-            labelList.push_back(lb);
+            if (LabelCmdText(ry, ry->label, lb.text))             labelList.push_back(lb);
             break;
         }
         case GeoType::Line3: {
@@ -33963,8 +36719,7 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
             lb.op = DrawOp::Text;
             lb.color = ObjectColor(l3->color, darkTheme);
             lb.pts = { (float)(x1 + 6 * us), (float)(y1 - 6 * us) };
-            lb.text = l3->label;
-            labelList.push_back(lb);
+            if (LabelCmdText(l3, l3->label, lb.text))             labelList.push_back(lb);
             break;
         }
         case GeoType::Segment: {
@@ -33991,8 +36746,7 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
             const std::string sCol = ObjectColor(s->color, darkTheme);
             lb.color = visMid > 0.999 ? sCol : rgbaOfHex(sCol, visMid);
             lb.pts = { (float)(0.5 * (x1 + x2) + 6 * us), (float)(0.5 * (y1 + y2) - 6 * us) };
-            lb.text = s->label;
-            labelList.push_back(lb);
+            if (LabelCmdText(s, s->label, lb.text))             labelList.push_back(lb);
             break;
         }
         case GeoType::Vector: {
@@ -34034,8 +36788,7 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
             lb.op = DrawOp::Text;
             lb.color = visMidV > 0.999 ? vCol : rgbaOfHex(vCol, visMidV);
             lb.pts = { (float)(0.5 * (x1 + x2) + 6 * us), (float)(0.5 * (y1 + y2) - 6 * us) };
-            lb.text = v->label;
-            labelList.push_back(lb);
+            if (LabelCmdText(v, v->label, lb.text))             labelList.push_back(lb);
             break;
         }
         case GeoType::Point: {
@@ -34058,16 +36811,19 @@ void Kernel::render3D(std::vector<DrawCmd> &out)
                 strokeList.push_back(ring);
             }
             DrawCmd d;
-            d.op = DrawOp::FillCircle;
+            // 1.6.8 子批四 SetPointStyle：3D 同 2D 标记口径（PointMarker）；
+            // 遮挡调淡对线族标记同样生效
+            d.op = PointMarker(p->pointStyle, px, py, p->pointSize * us, us, d.pts);
             d.color = visP > 0.999 ? pCol : rgbaOfHex(pCol, visP);
-            d.pts = { (float)px, (float)py, (float)(p->pointSize * us) };
+            if (d.op == DrawOp::MultiSeg || d.op == DrawOp::CirclePix) {
+                d.lineWidth = 2.0f * (float)us;
+            }
             strokeList.push_back(d);
             DrawCmd lb;
             lb.op = DrawOp::Text;
             lb.color = visP > 0.999 ? pCol : rgbaOfHex(pCol, visP);
             lb.pts = { (float)(px + 4 * us), (float)(py - 2 * p->pointSize * us - 2 * us) };
-            lb.text = p->label;
-            labelList.push_back(lb);
+            if (LabelCmdText(p, p->label, lb.text))             labelList.push_back(lb);
             break;
         }
         default:
@@ -34388,21 +37144,56 @@ namespace {
 
 // 公共样式头：<element> 开标签 + show/objColor/layer/labelMode。
 // objAlpha：填充不透明度（上游 objColor@alpha；不等式/多边形/角写入并读回）
+// 1.6.8 子批四：show label 真值往返（ShowLabel）；labelMode 真值
+//（SetLabelMode）；新增 caption/fixed/lineOpacity/decoration/fillImage/
+// dynColor/condShow 自产节点（官方文件缺省不受影响）
 void AppendElementHead(std::string &o, const GeoElement &g, const char *type,
                        double objAlpha = 0.0)
 {
     o += std::string("<element type=\"") + type + "\" label=\"" + XmlEsc(g.label) + "\">\n";
-    o += std::string("<show object=\"") + (g.visible ? "true" : "false") + "\" label=\"true\"/>\n";
+    o += std::string("<show object=\"") + (g.visible ? "true" : "false")
+       + "\" label=\"" + (g.labelVisible ? "true" : "false") + "\"/>\n";
     o += "<objColor r=\"" + std::to_string(g.color.r) + "\" g=\"" + std::to_string(g.color.g)
        + "\" b=\"" + std::to_string(g.color.b) + "\" alpha=\"" + NumA(objAlpha) + "\"/>\n";
     // 173包 层序真实值往返（原硬编 0，读侧从未读——层序一期落地）
-    o += "<layer val=\"" + std::to_string(g.layer) + "\"/>\n<labelMode val=\"0\"/>\n";
+    o += "<layer val=\"" + std::to_string(g.layer) + "\"/>\n<labelMode val=\""
+       + std::to_string(g.labelMode) + "\"/>\n";
+    if (!g.caption.empty()) {
+        o += "<caption val=\"" + XmlEsc(g.caption) + "\"/>\n";
+    }
+    if (g.fixed) {
+        o += "<fixed val=\"true\"/>\n";
+    }
+    if (g.lineOpacity != 100) {
+        o += "<lineOpacity val=\"" + std::to_string(g.lineOpacity) + "\"/>\n";
+    }
+    if (g.deco != 0) {
+        o += "<decoration val=\"" + std::to_string(g.deco) + "\"/>\n";
+    }
+    if (g.tooltipMode != 0) {
+        o += "<tooltipMode val=\"" + std::to_string(g.tooltipMode) + "\"/>\n";
+    }
+    if (!g.fillImage.empty()) {
+        o += "<fillImage val=\"" + XmlEsc(g.fillImage) + "\"/>\n";
+    }
+    if (!g.dynR.empty()) {
+        o += "<dynColor r=\"" + XmlEsc(g.dynR) + "\" g=\"" + XmlEsc(g.dynG)
+           + "\" b=\"" + XmlEsc(g.dynB) + "\"";
+        if (!g.dynA.empty()) {
+            o += " a=\"" + XmlEsc(g.dynA) + "\"";
+        }
+        o += "/>\n";
+    }
+    if (!g.condShow.empty()) {
+        o += "<condShow val=\"" + XmlEsc(g.condShow) + "\"/>\n";
+    }
 }
 
-void AppendLineStyle(std::string &o, int thickness)
+// 1.6.8 子批四：lineStyle type 真值往返（SetLineStyle 索引 0..4）
+void AppendLineStyle(std::string &o, const GeoElement &g)
 {
-    o += "<lineStyle thickness=\"" + std::to_string(thickness)
-       + "\" type=\"0\" typeHidden=\"0\"/>\n</element>\n";
+    o += "<lineStyle thickness=\"" + std::to_string(g.lineThickness)
+       + "\" type=\"" + std::to_string(g.lineStyleType) + "\" typeHidden=\"0\"/>\n</element>\n";
 }
 
 // 通用命令写出：<command name=..><input a0=../><output a0=本对象/></command>。
@@ -34438,8 +37229,14 @@ std::string Kernel::getXml() const
     // 1.0.6.6 弧度会话标记回写（官方 <kernel><angleUnit> 同位；度制=无段，
     // 读侧缺段即 degree）。表达式层角引用出弧度值的比例随会话，缺了这段
     // 自产文件重开会退回度制语义
-    if (angleRadian) {
-        o += "<kernel>\n\t<angleUnit val=\"radian\"/>\n</kernel>\n";
+    // 1.6.8 子批四：<protoStep val>（SetConstructionStep 构造步协议）同段
+    if (angleRadian || showStep != INT_MAX) {
+        o += "<kernel>\n";
+        if (angleRadian) o += "\t<angleUnit val=\"radian\"/>\n";
+        if (showStep != INT_MAX) {
+            o += "\t<protoStep val=\"" + std::to_string(showStep) + "\"/>\n";
+        }
+        o += "</kernel>\n";
     }
     o += "<construction title=\"\" author=\"\" date=\"\">\n";
 
@@ -34517,14 +37314,19 @@ std::string Kernel::getXml() const
             if (p->trace) {
                 o += "<trace val=\"true\"/>\n";
             }
-            o += "<pointSize val=\"" + std::to_string(p->pointSize) + "\"/>\n</element>\n";
+            o += "<pointSize val=\"" + std::to_string(p->pointSize) + "\"/>\n";
+            // 1.6.8 子批四 SetPointStyle 往返（默认 0 不写出）
+            if (p->pointStyle != 0) {
+                o += "<pointStyle val=\"" + std::to_string(p->pointStyle) + "\"/>\n";
+            }
+            o += "</element>\n";
             break;
         }
         case GeoType::Segment: {
             GeoSegment *s = static_cast<GeoSegment *>(g);
             AppendCommandXml(o, *s);
             AppendElementHead(o, *s, "segment");
-            AppendLineStyle(o, s->lineThickness);
+            AppendLineStyle(o, *s);
             break;
         }
         case GeoType::Locus: {
@@ -34532,7 +37334,7 @@ std::string Kernel::getXml() const
             GeoLocus *L = static_cast<GeoLocus *>(g);
             AppendCommandXml(o, *L);
             AppendElementHead(o, *L, "locus");
-            AppendLineStyle(o, L->lineThickness);
+            AppendLineStyle(o, *L);
             break;
         }
         case GeoType::Sector: {
@@ -34541,7 +37343,7 @@ std::string Kernel::getXml() const
             GeoSector *S = static_cast<GeoSector *>(g);
             AppendCommandXml(o, *S);
             AppendElementHead(o, *S, "sector");
-            AppendLineStyle(o, S->lineThickness);
+            AppendLineStyle(o, *S);
             if (!S->diamMode && S->c) {
                 o += "<startPoint a0=\"" + XmlEsc(S->c->label) + "\"/>\n";
             }
@@ -34561,7 +37363,7 @@ std::string Kernel::getXml() const
             GeoSpline *S = static_cast<GeoSpline *>(g);
             AppendCommandXml(o, *S);
             AppendElementHead(o, *S, S->bezier ? "beziercurve" : "spline");
-            AppendLineStyle(o, S->lineThickness);
+            AppendLineStyle(o, *S);
             break;
         }
         case GeoType::Line: {
@@ -34575,35 +37377,35 @@ std::string Kernel::getXml() const
                    + XmlEsc(l->src) + "\"/>\n";
             }
             AppendElementHead(o, *l, "line");
-            AppendLineStyle(o, l->lineThickness);
+            AppendLineStyle(o, *l);
             break;
         }
         case GeoType::Ray: {
             GeoRay *r = static_cast<GeoRay *>(g);
             AppendCommandXml(o, *r);
             AppendElementHead(o, *r, "ray");
-            AppendLineStyle(o, r->lineThickness);
+            AppendLineStyle(o, *r);
             break;
         }
         case GeoType::Vector: {
             GeoVector *v = static_cast<GeoVector *>(g);
             AppendCommandXml(o, *v);
             AppendElementHead(o, *v, "vector");
-            AppendLineStyle(o, v->lineThickness);
+            AppendLineStyle(o, *v);
             break;
         }
         case GeoType::Circle: {
             GeoCircle *c = static_cast<GeoCircle *>(g);
             AppendCommandXml(o, *c);
             AppendElementHead(o, *c, "circle");
-            AppendLineStyle(o, c->lineThickness);
+            AppendLineStyle(o, *c);
             break;
         }
         case GeoType::Polygon: {
             GeoPolygon *pg = static_cast<GeoPolygon *>(g);
             AppendCommandXml(o, *pg);
             AppendElementHead(o, *pg, "polygon", pg->fillAlpha);
-            AppendLineStyle(o, pg->lineThickness);
+            AppendLineStyle(o, *pg);
             break;
         }
         case GeoType::Angle: {
@@ -34632,7 +37434,7 @@ std::string Kernel::getXml() const
             }
             AppendElementHead(o, *f, "function",
                 (f->ineqOp || f->ineqCombo()) ? f->fillAlpha : 0.0);
-            AppendLineStyle(o, f->lineThickness);
+            AppendLineStyle(o, *f);
             break;
         }
         case GeoType::Image: {
@@ -34780,6 +37582,12 @@ std::string Kernel::getXml() const
                 o += "<startPoint x=\"" + NumA(t->x) + "\" y=\"" + NumA(t->y)
                    + "\" z=\"1\"/>\n";
             }
+            // 1.6.8 子批四 SetBackgroundColor：文本背景色往返
+            if (t->hasBg) {
+                o += "<bgColor r=\"" + std::to_string(t->bg.r) + "\" g=\""
+                   + std::to_string(t->bg.g) + "\" b=\"" + std::to_string(t->bg.b)
+                   + "\"/>\n";
+            }
             o += "</element>\n";
             break;
         }
@@ -34804,14 +37612,14 @@ std::string Kernel::getXml() const
             GeoSphere *sp = static_cast<GeoSphere *>(g);
             AppendCommandXml(o, *sp);
             AppendElementHead(o, *sp, "sphere", sp->fillAlpha);
-            AppendLineStyle(o, sp->lineThickness);
+            AppendLineStyle(o, *sp);
             break;
         }
         case GeoType::Cylinder: {
             GeoCylinder *cy = static_cast<GeoCylinder *>(g);
             AppendCommandXml(o, *cy);
             AppendElementHead(o, *cy, "cylinder", cy->fillAlpha);
-            AppendLineStyle(o, cy->lineThickness);
+            AppendLineStyle(o, *cy);
             break;
         }
         case GeoType::Cone: {
@@ -34819,7 +37627,7 @@ std::string Kernel::getXml() const
             GeoCone *cn = static_cast<GeoCone *>(g);
             AppendCommandXml(o, *cn);
             AppendElementHead(o, *cn, "cone", cn->fillAlpha);
-            AppendLineStyle(o, cn->lineThickness);
+            AppendLineStyle(o, *cn);
             break;
         }
         case GeoType::Solid: {
@@ -34827,14 +37635,14 @@ std::string Kernel::getXml() const
             GeoSolid *sd = static_cast<GeoSolid *>(g);
             AppendCommandXml(o, *sd);
             AppendElementHead(o, *sd, "solid", sd->fillAlpha);
-            AppendLineStyle(o, sd->lineThickness);
+            AppendLineStyle(o, *sd);
             break;
         }
         case GeoType::Line3: {
             GeoLine3 *l3 = static_cast<GeoLine3 *>(g);
             AppendCommandXml(o, *l3);
             AppendElementHead(o, *l3, "line3d");
-            AppendLineStyle(o, l3->lineThickness);
+            AppendLineStyle(o, *l3);
             break;
         }
         case GeoType::Plane: {
@@ -34848,7 +37656,7 @@ std::string Kernel::getXml() const
                    + XmlEsc(pl->src) + "\"/>\n";
             }
             AppendElementHead(o, *pl, "plane", pl->fillAlpha);
-            AppendLineStyle(o, pl->lineThickness);
+            AppendLineStyle(o, *pl);
             break;
         }
         case GeoType::Circle3: {
@@ -34856,7 +37664,7 @@ std::string Kernel::getXml() const
             GeoCircle3 *c3 = static_cast<GeoCircle3 *>(g);
             AppendCommandXml(o, *c3);
             AppendElementHead(o, *c3, "circle3");
-            AppendLineStyle(o, c3->lineThickness);
+            AppendLineStyle(o, *c3);
             break;
         }
         case GeoType::Conic3: {
@@ -34864,7 +37672,7 @@ std::string Kernel::getXml() const
             GeoConic3 *cn = static_cast<GeoConic3 *>(g);
             AppendCommandXml(o, *cn);
             AppendElementHead(o, *cn, "conic3");
-            AppendLineStyle(o, cn->lineThickness);
+            AppendLineStyle(o, *cn);
             break;
         }
         case GeoType::Conic2: {
@@ -34872,7 +37680,7 @@ std::string Kernel::getXml() const
             GeoConic2 *cn = static_cast<GeoConic2 *>(g);
             AppendCommandXml(o, *cn);
             AppendElementHead(o, *cn, "conic2");
-            AppendLineStyle(o, cn->lineThickness);
+            AppendLineStyle(o, *cn);
             break;
         }
         case GeoType::Curve3: {
@@ -34880,7 +37688,7 @@ std::string Kernel::getXml() const
             GeoCurve3 *cv3 = static_cast<GeoCurve3 *>(g);
             AppendCommandXml(o, *cv3);
             AppendElementHead(o, *cv3, "curve3");
-            AppendLineStyle(o, cv3->lineThickness);
+            AppendLineStyle(o, *cv3);
             break;
         }
         }
@@ -34988,6 +37796,17 @@ static void ParseTextStyle(Kernel &kn, GeoText *tx, const std::string &inner)
             tx->y = AttrNum(t, "y", tx->y);
         }
     }
+    // 1.6.8 子批四 SetBackgroundColor 往返（<bgColor r g b>；缺段=无背景）
+    const size_t bgp = inner.find("<bgColor");
+    if (bgp != std::string::npos) {
+        const size_t end = inner.find('>', bgp);
+        const std::string t = inner.substr(bgp, end == std::string::npos
+            ? std::string::npos : end - bgp);
+        tx->hasBg = true;
+        tx->bg.r = (int)AttrNum(t, "r", (double)tx->bg.r);
+        tx->bg.g = (int)AttrNum(t, "g", (double)tx->bg.g);
+        tx->bg.b = (int)AttrNum(t, "b", (double)tx->bg.b);
+    }
 }
 
 // 样式应用到既有对象（颜色/线宽/点径/显隐）
@@ -35060,6 +37879,11 @@ void Kernel::xmlApplyStyle(GeoElement *e, const std::string &inner)
         const size_t end = inner.find('>', ls);
         const std::string t = inner.substr(ls, end == std::string::npos ? end : end - ls);
         e->lineThickness = (int)AttrNum(t, "thickness", (double)e->lineThickness);
+        // 1.6.8 子批四：线型索引往返（官方 type 为 dash 图案值，本内核按
+        // SetLineStyle 索引 0..4 自产口径存取；越界钳 0）
+        int lty = (int)AttrNum(t, "type", 0.0);
+        if (lty < 0 || lty > 4) lty = 0;
+        e->lineStyleType = lty;
     }
     size_t sh = inner.find("<show");
     if (sh != std::string::npos) {
@@ -35068,6 +37892,73 @@ void Kernel::xmlApplyStyle(GeoElement *e, const std::string &inner)
         const std::string obj = AttrVal(t, "object");
         if (obj == "false") e->visible = false;
         else if (obj == "true") e->visible = true;
+        // 1.6.8 子批四 ShowLabel 往返（官方 <show label>；缺属性=默认显）
+        const std::string lb = AttrVal(t, "label");
+        if (lb == "false") e->labelVisible = false;
+        else if (lb == "true") e->labelVisible = true;
+    }
+    // 1.6.8 子批四 样式/脚本族读回（自产节点；缺段=默认值不受影响）
+    {
+        size_t lm = inner.find("<labelMode");
+        if (lm != std::string::npos) {
+            const size_t end = inner.find('>', lm);
+            const std::string t = inner.substr(lm, end == std::string::npos ? end : end - lm);
+            int m = (int)AttrNum(t, "val", 0.0);
+            e->labelMode = m >= 0 && m <= 3 ? m : 0;
+        }
+        size_t cp = inner.find("<caption");
+        if (cp != std::string::npos) {
+            const size_t end = inner.find('>', cp);
+            const std::string t = inner.substr(cp, end == std::string::npos ? end : end - cp);
+            e->caption = AttrVal(t, "val");
+        }
+        size_t fx = inner.find("<fixed");
+        if (fx != std::string::npos) {
+            const size_t end = inner.find('>', fx);
+            const std::string t = inner.substr(fx, end == std::string::npos ? end : end - fx);
+            e->fixed = AttrVal(t, "val") == "true";
+        }
+        size_t lo = inner.find("<lineOpacity");
+        if (lo != std::string::npos) {
+            const size_t end = inner.find('>', lo);
+            const std::string t = inner.substr(lo, end == std::string::npos ? end : end - lo);
+            int v = (int)std::lround(AttrNum(t, "val", 100.0));
+            e->lineOpacity = v < 0 ? 0 : (v > 100 ? 100 : v);
+        }
+        size_t dc = inner.find("<decoration");
+        if (dc != std::string::npos) {
+            const size_t end = inner.find('>', dc);
+            const std::string t = inner.substr(dc, end == std::string::npos ? end : end - dc);
+            int v = (int)AttrNum(t, "val", 0.0);
+            e->deco = v < 0 ? 0 : v;
+        }
+        size_t tt = inner.find("<tooltipMode");
+        if (tt != std::string::npos) {
+            const size_t end = inner.find('>', tt);
+            const std::string t = inner.substr(tt, end == std::string::npos ? end : end - tt);
+            e->tooltipMode = (int)AttrNum(t, "val", 0.0);
+        }
+        size_t fi = inner.find("<fillImage");
+        if (fi != std::string::npos) {
+            const size_t end = inner.find('>', fi);
+            const std::string t = inner.substr(fi, end == std::string::npos ? end : end - fi);
+            e->fillImage = AttrVal(t, "val");
+        }
+        size_t dyc = inner.find("<dynColor");
+        if (dyc != std::string::npos) {
+            const size_t end = inner.find('>', dyc);
+            const std::string t = inner.substr(dyc, end == std::string::npos ? end : end - dyc);
+            e->dynR = AttrVal(t, "r");
+            e->dynG = AttrVal(t, "g");
+            e->dynB = AttrVal(t, "b");
+            e->dynA = AttrVal(t, "a");
+        }
+        size_t cs = inner.find("<condShow");
+        if (cs != std::string::npos) {
+            const size_t end = inner.find('>', cs);
+            const std::string t = inner.substr(cs, end == std::string::npos ? end : end - cs);
+            e->condShow = AttrVal(t, "val");
+        }
     }
     GeoPoint *p = dynamic_cast<GeoPoint *>(e);
     if (p) {
@@ -35076,6 +37967,14 @@ void Kernel::xmlApplyStyle(GeoElement *e, const std::string &inner)
             const size_t end = inner.find('>', ps);
             const std::string t = inner.substr(ps, end == std::string::npos ? end : end - ps);
             p->pointSize = (int)AttrNum(t, "val", (double)p->pointSize);
+        }
+        // 1.6.8 子批四 SetPointStyle 往返
+        size_t pst = inner.find("<pointStyle");
+        if (pst != std::string::npos) {
+            const size_t end = inner.find('>', pst);
+            const std::string t = inner.substr(pst, end == std::string::npos ? end : end - pst);
+            int v = (int)AttrNum(t, "val", 0.0);
+            p->pointStyle = v < 0 ? 0 : (v > 10 ? 10 : v);
         }
         // 141包 轨迹追踪恢复（<trace val="true"/>；缺段=关）
         {
@@ -35417,6 +38316,15 @@ bool Kernel::setXml(const std::string &xml, int *skippedOut)
                 const std::string tag = seg.substr(au, auEnd == std::string::npos
                     ? std::string::npos : auEnd - au);
                 angleRadian = AttrVal(tag, "val") == "radian";
+            }
+            // 1.6.8 子批四：构造步协议恢复（缺段=全显 INT_MAX）
+            const size_t ps = seg.find("<protoStep");
+            if (ps != std::string::npos) {
+                const size_t psEnd = seg.find('>', ps);
+                const std::string tag = seg.substr(ps, psEnd == std::string::npos
+                    ? std::string::npos : psEnd - ps);
+                const double v = AttrNum(tag, "val", 0.0);
+                showStep = v > 0.5 ? (int)std::lround(v) : INT_MAX;
             }
         }
     }

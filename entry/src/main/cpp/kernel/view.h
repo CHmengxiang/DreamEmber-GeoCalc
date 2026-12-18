@@ -65,6 +65,9 @@ public:
     double pitch = 20.0;        // 仰角（度）：>0 自上往下看
     double scale = 50.0;        // 每世界单位像素数（上游 SCALE_STANDARD 同值）
     double r0 = 0.0, u0 = 0.0;  // 1.0.8.3 平移：视图中心在 right/up 轴上的世界投影
+    // 1.6.8 子批四 SetSpinSpeed（上游 setRotContinueAnimation 同义）：>0 时
+    // 3D 视图持续自旋（度/帧，View3D 定时器按此推进 yaw）；0=停
+    double spinSpeed = 0.0;
 
     // 1.1.3.12 视图预设（GGB 3D 视图标准方向同语汇）：0=标准（默认轨道位）
     // 1=俯视 xy 面（x 右 y 上）2=正视 xz 面（x 右 z 上）3=侧视 yz 面（y 右

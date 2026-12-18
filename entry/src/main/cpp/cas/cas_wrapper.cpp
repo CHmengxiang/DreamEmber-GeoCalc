@@ -11,7 +11,10 @@
 #include <pthread.h>
 #include <signal.h>
 #include <setjmp.h>
+#include <stdint.h>
 #include <string.h>
+#include <ucontext.h>
+#include <link.h>
 #include <giac/config.h>
 #include <giac/giac.h>
 // hilog 必须在 giac 头之后引入：其 LOG_TAG/LOG_DOMAIN 宏会撞坏 ti89.h 的枚举；
@@ -51,6 +54,15 @@ static std::string CasEval(const std::string &expr)
         static bool inited = false;
         if (!inited) {
             g_cas_stage = 1;
+            // giac 的全局 context0 在本仓构建里是 nullptr（global.cc 只在
+            // NSPIRE_NEWLIB 下 new，常规 main() 路径缺席），而 giac 源码里
+            // 1000+ 处直接把 context0 当有效上下文传给内部函数（fglm_lex、
+            // 素性判定、modular 算法等）。本应用全程单 context 单线程求值，
+            // 把 context0 指向它，避免这些路径拿到空上下文。
+            //（真机 gbasis(plex/revlex)、ilaplace 信号 11 的根因另有其人：
+            //  libbf 与 tommath 的 mp_add/mp_sub/mp_mul 同名符号冲突，见
+            //  CMakeLists.txt libbf.c 编译宏修复；本行属防御性对齐。）
+            context0 = ctx;
             // 关闭 giac 内部多线程：真机 sysconf 报告多核后部分算法会开工作
             // 线程（do_thread_fftmult / do_convert_from 等），它们既不在本文件
             // 的信号防护内也没有大栈；上游官方 wasm 构建同样从不启用
@@ -100,8 +112,13 @@ static sigjmp_buf g_cas_env;
 static volatile sig_atomic_t g_cas_armed = 0;
 static pthread_t g_cas_tid;
 static char g_cas_altstack[131072];   // musl SIGSTKSZ=8K 太小，独立备用栈给 128K
+// 崩溃现场（在 handler 里只记字，回正常栈后再解析符号/日志）：
+// 真机 gbasis(plex/revlex)、ilaplace 信号 11 静态排查无果，记录 fault PC 的
+// 模块内偏移 + fault 地址，配合本地 .so addr2line 直接定位到 giac 源码行
+static volatile uintptr_t g_fault_pc = 0;
+static volatile uintptr_t g_fault_addr = 0;
 
-static void CasSignalHandler(int sig, siginfo_t *, void *)
+static void CasSignalHandler(int sig, siginfo_t *si, void *ucv)
 {
     if (!g_cas_armed || !pthread_equal(pthread_self(), g_cas_tid)) {
         struct sigaction sa;
@@ -113,6 +130,14 @@ static void CasSignalHandler(int sig, siginfo_t *, void *)
         return;
     }
     g_cas_armed = 0;
+#if defined(__x86_64__)
+    if (ucv != nullptr)
+        g_fault_pc = (uintptr_t)((ucontext_t *)ucv)->uc_mcontext.gregs[REG_RIP];
+#elif defined(__aarch64__)
+    if (ucv != nullptr)
+        g_fault_pc = (uintptr_t)((ucontext_t *)ucv)->uc_mcontext.pc;
+#endif
+    if (si != nullptr) g_fault_addr = (uintptr_t)si->si_addr;
     siglongjmp(g_cas_env, sig == 0 ? 99 : sig);
 }
 
@@ -143,6 +168,22 @@ static void RestoreCasGuards()
         sigaction(kCasSignals[i], &g_cas_old[i], nullptr);
 }
 
+// dl_iterate_phdr 找本模块加载基址（fault PC - base = 本地 .so 的链接期地址，
+// 可 `addr2line -e libdreamember.so` 直接定位）
+struct CasBaseFind {
+    uintptr_t base;
+};
+
+static int CasFindSelfBase(struct dl_phdr_info *info, size_t, void *data)
+{
+    CasBaseFind *bf = static_cast<CasBaseFind *>(data);
+    if (info->dlpi_name != nullptr && strstr(info->dlpi_name, "libdreamember.so") != nullptr) {
+        bf->base = (uintptr_t)info->dlpi_addr;
+        return 1;
+    }
+    return 0;
+}
+
 static void *CasThreadEntry(void *p)
 {
     CasJob *j = static_cast<CasJob *>(p);
@@ -156,9 +197,13 @@ static void *CasThreadEntry(void *p)
     } else {
         // 先恢复旧 handler 再收尾：handler 路径越短越好，后续动作都在正常栈上
         RestoreCasGuards();
+        CasBaseFind bf = { 0 };
+        dl_iterate_phdr(CasFindSelfBase, &bf);
+        const unsigned long pc = (unsigned long)g_fault_pc;
+        const unsigned long rel = (bf.base != 0 && pc >= bf.base) ? pc - bf.base : 0;
         OH_LOG_Print(LOG_APP, LOG_ERROR, 0xE520, "CasEval",
-                     "cas fault sig=%{public}d stage=%{public}s expr=%{public}s",
-                     sig, CasStageName(g_cas_stage), j->in->c_str());
+                     "cas fault sig=%{public}d stage=%{public}s addr=0x%{public}lx relpc=0x%{public}lx expr=%{public}s",
+                     sig, CasStageName(g_cas_stage), (unsigned long)g_fault_addr, rel, j->in->c_str());
         *j->out = std::string("error: CAS 内部错误(信号 ") + std::to_string(sig) +
                   "，阶段 " + CasStageName(g_cas_stage) + ")";
     }

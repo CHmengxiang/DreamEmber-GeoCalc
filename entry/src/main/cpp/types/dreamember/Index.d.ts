@@ -14,6 +14,9 @@ export const kernelRender: (width: number, height: number, uiScale?: number, dar
 // 1.0.8.1 三维视图（3D 一期）：帧协议与 2D 同一套
 export const kernelRender3D: (width: number, height: number, uiScale?: number, dark?: boolean) => string;
 export const kernel3DRotate: (dx: number, dy: number) => string;
+// 1.6.8 子批四 SetSpinSpeed：自旋步进（按内核 spinSpeed 推进 yaw 一帧并
+// 返回重绘帧；speed=0 原样返回，View3D 定时器据此停摆）
+export const kernel3DSpin: () => string;
 export const kernel3DZoom: (factor: number) => string;
 export const kernel3DReset: () => string;
 export const kernel3DPreset: (kind: number) => string;
@@ -55,6 +58,9 @@ export const kernelImageAspect: (label: string, iw: number, ih: number) => strin
 export const kernelSetMedia: (label: string, data: ArrayBuffer) => void;
 export const kernelGetMedia: (label: string) => ArrayBuffer;
 export const kernelViewInfo: () => string;
+// 1.6.8 子批四 SetPerspective：内核透视切换信号（"1"=开 3D "0"=回 2D），
+// CanvasView input() 后轮询比对 view3dOn
+export const kernelWant3D: () => string;
 // 141包 轨迹追踪：kernelSetTrace(label, on) 开关（开/关均清缓冲）；
 // kernelClearTraces() 清全部缓冲（开关状态保持）
 export const kernelSetTrace: (label: string, on: boolean) => void;

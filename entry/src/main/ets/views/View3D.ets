@@ -84,6 +84,15 @@ export struct View3D {
   private pendZoom: number = 1.0;   // 双指缩放因子连乘
   private pendPanX: number = 0;     // 双指平移累积（vp）
   private pendPanY: number = 0;
+  // 1.6.8 子批四 SetSpinSpeed 自旋定时器（refresh 启动；speed=0 自停）
+  private spinTimer: number = -1;
+
+  aboutToDisappear(): void {
+    if (this.spinTimer >= 0) {
+      clearInterval(this.spinTimer);
+      this.spinTimer = -1;
+    }
+  }
 
   private onRefreshBump(): void {
     this.refresh();
@@ -182,6 +191,25 @@ export struct View3D {
     }
     this.execFrame(dreamemberKernel.kernelRender3D(this.canvasW, this.canvasH,
       this.uiScale, this.dark));
+    // 1.6.8 子批四 SetSpinSpeed：每次重取帧后启动自旋定时器（speed=0 时
+    // kernel3DSpin 返回空串，定时器见空即自停——空转零渲染开销）
+    this.startSpinTicker();
+  }
+
+  // 自旋定时器：40ms 步进一帧；speed=0（空串）自动停摆
+  private startSpinTicker(): void {
+    if (this.spinTimer >= 0) {
+      return;
+    }
+    this.spinTimer = setInterval(() => {
+      const f: string = dreamemberKernel.kernel3DSpin();
+      if (f.length === 0) {
+        clearInterval(this.spinTimer);
+        this.spinTimer = -1;
+        return;
+      }
+      this.execFrame(f);
+    }, 40);
   }
 
   // ---- 帧执行器（op 语义与 CanvasView.execFrame 一致；3D 帧是同一协议） ----
@@ -203,7 +231,8 @@ export struct View3D {
       const lw = parseFloat(parts[2]);
       let text = '';
       let coordsStr = parts[3];
-      if (op === 't') {
+      if (op === 't' || op === 'b') {
+        // 1.6.8 子批四：'b'（TextBg）同携文本字段
         text = parts[3];
         coordsStr = parts.length > 4 ? parts[4] : '';
       }
@@ -275,6 +304,24 @@ export struct View3D {
             this.ctx.fillText(text, nums[0], nums[1]);
           }
           break;
+        case 'b': {
+          // 1.6.8 子批四 SetBackgroundColor：3D 文本背景衬（CanvasView 'b' 同口径）
+          if (text.length === 0 || nums.length < 2) {
+            break;
+          }
+          const fsB = Math.round(14 * this.uiScale);
+          this.ctx.font = `${fsB}px sans-serif`;
+          let wB = 0;
+          const linesB = text.split('\n');
+          for (const lnB of linesB) {
+            wB = Math.max(wB, this.ctx.measureText(lnB).width);
+          }
+          const padB = 2 * this.uiScale;
+          this.ctx.fillStyle = color;
+          this.ctx.fillRect(nums[0] - padB, nums[1] - fsB - padB,
+            wB + 2 * padB, fsB * 1.25 * linesB.length + 2 * padB);
+          break;
+        }
         case 'a':
           if (nums.length >= 6) {
             this.ctx.beginPath();

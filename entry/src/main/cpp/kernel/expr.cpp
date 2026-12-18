@@ -411,6 +411,55 @@ bool IsCommandCallName(const std::string &n)
         "nsolveode", "zeta", "psi", "polygamma", "lambertw",
         "cosintegral", "sinintegral", "expintegral", "gammaregularized",
         "betaregularized", "ibeta",
+        // 1.6.7：线代数 + CAS 符号族（第一阶段）——线代 8
+        //（eigenvalues/eigenvectors/jordandiagonalization/ludecomposition/
+        // qrdecomposition/svd/characteristicpolynomial/minimalpolynomial）+
+        // Gröbner 3（groebnerlex/groebnerdegrevlex/groebnerlexdeg）+
+        // Laplace 2（laplace/inverselaplace）
+        "eigenvalues", "eigenvectors", "jordandiagonalization", "ludecomposition",
+        "qrdecomposition", "svd", "characteristicpolynomial", "minimalpolynomial",
+        "groebnerlex", "groebnerdegrevlex", "groebnerlexdeg",
+        "laplace", "inverselaplace",
+        // 1.6.7 阶段二：数值/符号求解收尾 + 三角化简——
+        // 求解 4（solutions/nsolve/nsolutions/csolutions）+ 数值积分 1（nintegral）+
+        // 符号积分 1（integralsymbolic）+ 三角化简 3（trigexpand/trigcombine/trigsimplify）
+        "solutions", "nsolve", "nsolutions", "csolutions",
+        "nintegral", "integralsymbolic",
+        "trigexpand", "trigcombine", "trigsimplify",
+        // 1.6.7 阶段三：曲线/求解收尾 4——PlotSolve（解点列表）+
+        // NInvert（函数数值反演）+ ParametricDerivative（参数曲线导数）+
+        // DataFunction（列表数据样条函数）。Cubic/Envelope/LocusEquation
+        // 需隐式曲线/证明器基建，留后续阶段。
+        "plotsolve", "ninvert", "parametricderivative", "datafunction",
+        // 1.6.7 阶段四：Cubic（过点三次隐式曲线，GeoLocus 网格扫描口径）
+        "cubic",
+        // 1.6.7 阶段四：LocusEquation（轨迹隐式方程，扫掠采样+多项式拟合）+
+        // Envelope（直线族包络，邻线交点法）
+        "locusequation", "envelope",
+        // 1.6.8 脚本/视图控制族·子批一~三：视图控制 6（showaxes/showgrid/
+        // zoomin/zoomout/centerview/setaxesratio）+ 对象属性 10（setvalue/
+        // setcoords/setcolor/setvisibleinview/setlinethickness/setpointsize/
+        // setlayer/setfilling/settrace/setseed）+ 对象操作 6（delete/rename/
+        // name/constructionstep/updateconstruction/gettime）
+        "showaxes", "showgrid", "zoomin", "zoomout", "centerview", "setaxesratio",
+        "setvalue", "setcoords", "setcolor", "setvisibleinview", "setlinethickness",
+        "setpointsize", "setlayer", "setfilling", "settrace", "setseed",
+        "delete", "rename", "name", "constructionstep", "updateconstruction", "gettime",
+        // 1.6.8 子批三补：copyfreeobject/selectobjects/selectedindex/setviewdirection
+        "copyfreeobject", "selectobjects", "selectedindex", "setviewdirection",
+        // 1.6.8 子批四（样式/脚本族 21 名）：setfixed/setlinestyle/setpointstyle/
+        // setdecoration/setlabelmode/setcaption/showlabel/showlayer/hidelayer/
+        // setlineopacity/setlevelofdetail/setimage/setdynamiccolor/
+        // setconditiontoshowobject/setbackgroundcolor/setperspective/
+        // setconstructionstep/setactiveview/pan/setspinspeed/settooltipmode
+        "setfixed", "setlinestyle", "setpointstyle", "setdecoration",
+        "setlabelmode", "setcaption", "showlabel", "showlayer", "hidelayer",
+        "setlineopacity", "setlevelofdetail", "setimage", "setdynamiccolor",
+        "setconditiontoshowobject", "setbackgroundcolor", "setperspective",
+        "setconstructionstep", "setactiveview", "pan", "setspinspeed",
+        "settooltipmode",
+        // 1.6.8 翻案：StartRecord（全局轨迹录制开关，0/1 参）
+        "startrecord",
         "if"   // 表达式级 If(条件,则,否则)：防快捷建点改写劫持（If(2>1,3)）
     };
     std::string low;

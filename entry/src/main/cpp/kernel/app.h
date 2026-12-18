@@ -7,6 +7,7 @@
 #include <vector>
 #include <map>
 #include <cstdint>
+#include <climits>   // 1.6.8 子批四 showStep 用 INT_MAX
 #include <random>
 #include "kernel/geos.h"   // 150包 EncodeGif89a 用 uint8_t
 #include "kernel/view.h"
@@ -25,6 +26,8 @@ enum class DrawOp {
     Arc,         // 圆弧（角度工具）：cx,cy,r,start,end（canvas 弧度）
     FillPoly,    // 多边形填充：pts 成对顶点
     TextHalo,    // 文本选中底衬（strokeText 描边）
+    TextBg,      // 1.6.8 子批四 SetBackgroundColor：文本背景衬（text=内容，
+                 // 绘制端 measureText 量宽画底矩形；随后的 Text 指令画正文）
     Image,       // 158包 图片：pts=px,py,pw,ph（像素矩形），text=标签（ETS 侧
                  // 按标签查缓存的 PixelMap 绘制——位图不进帧协议）
 };
@@ -36,6 +39,9 @@ struct DrawCmd {
     std::string text;          // Text 内容或颜色（Polyline/Segment/Circle 用 color 字段）
     std::string color;
     float lineWidth = 1.7f;    // 上游：lineThickness/3（真机反馈：线条略细）
+    // 1.6.8 子批四：帧内关联对象（render/render3D 对象段打标；线型切虚线/
+    // 线透明度后处理用。不序列化——帧协议不变）
+    const GeoElement *owner = nullptr;
 };
 
 struct Geometry {
@@ -89,6 +95,22 @@ public:
     bool showAxes = true;
     // 深色画布（N3：跟随系统色深；近黑对象反白保证可读性）
     bool darkTheme = false;
+    // 1.6.8 子批四 构造步协议（SetConstructionStep）：只显示构造步 ≤ n 的
+    // 对象（构造步 = geos_ 下标 + 1，与 ConstructionStep 命令同口径）。
+    // INT_MAX = 全显（默认）。XML <protoStep val> 往返
+    int showStep = INT_MAX;
+    // 1.6.8 子批四 SetActiveView：后续视图命令（ZoomIn/ZoomOut/CenterView/
+    // Pan/SetAxesRatio）作用视图。1=2D（默认）2=3D（本应用无第二平面视图，
+    // 上游 VIEW_EUCLIDIAN2 槽位映射 3D）
+    int activeView = 1;
+    // 1.6.8 子批四 SetPerspective：透视码（"G"/"3D"/"G3D"…）。want3D 供
+    // ETS 轮询（kernelWant3D）切换 view3dOn——本内核无内核→UI 推送通道
+    std::string perspective;
+    bool want3D = false;
+    // 1.6.8 翻案 StartRecord：全局轨迹录制开关（上游 TraceManager.
+    // pauseAllTraces 同口径——为真时 recordTraces 不再追加任何点）。
+    // 运行态不持久化（上游 StartRecord 亦为 dummy 命令，不入 XML）
+    bool tracesPaused = false;
     // 1.6.5 2D 平移/捏合卡顿优化：手势期间的降级渲染开关（仅影响一帧——
     // kernelPan/kernelGestureZoom 的 fast 参数在渲染前置真、渲染后复位）。
     // 为真时 appendGrid 跳过副网格（unit/5 的 0.4px 细线，占网格线段 ~80%
@@ -157,6 +179,8 @@ public:
     void setTrace(const std::string &label, bool on);
     void clearTraces();
     void recordTraces();
+    // 1.6.8 子批四：条件显隐/动态颜色重算尾部求值（recomputeAll 调用）
+    void evalScriptedProps();
     // 141包 自由点重定义（删旧建新）轨迹态暂存：input() 删旧前置，add()
     // 消费（一次配对；input 入口清陈留态防失败路径残留串位）
     bool traceCarryOn_ = false;
@@ -171,6 +195,11 @@ public:
     // sweeping_ 挡住采样中嵌套触发的 Locus update（防重入）
     bool locusDomain(GeoElement *path, double &a, double &b);
     void updateLocus(GeoLocus *L);
+    // 1.6.7 阶段四 LocusEquation/Envelope 公用扫掠：与 updateLocus 同机制
+    //（sweeping_ 防重入、复位后跳过 owner 重算），但采样结果回传调用方
+    //（拟合 / 包络交点）而非直接填折线。owner=发起本次扫掠的对象
+    bool sweepSamples(GeoElement *owner, GeoPoint *p, GeoPoint *q,
+                      std::vector<std::pair<double, double>> &out);
     bool sweeping_ = false;
 
     // 命中测试：找像素 (px,py) 附近的可拖动自由点；返回 nullptr 表示无。

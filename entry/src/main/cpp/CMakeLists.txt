@@ -93,6 +93,17 @@ target_compile_definitions(giac PRIVATE
 # giac 源需要 C++11 且允许较多告警
 target_compile_options(giac PRIVATE -Wno-everything)
 
+# 二百一十六包修复：libbf.c 与 tommath 同名符号冲突。两者都导出
+# mp_add/mp_sub/mp_mul，但签名不同（libbf：bf_context_t*/limb_t* 六参；
+# tommath：mp_int* 三参）。giac 的 GMP 替换层（gmp_replacements.h 的
+# mpz_mul/mpz_add 等）按 tommath 三参调用，静态库链接期却把符号解析到
+# libbf 版本（最终 .so 里 mp_mul 位于 bf_cmp/mp_recip 同一簇），真机表现为
+# gbasis(...,plex/revlex)、ilaplace 等任何走 bignum 乘法的 CAS 路径
+# SIGSEGV（addr2line 落在 mp_mul，fault addr 0x0/0x1）。
+# 把 libbf 三个冲突符号改名（仅作用于该编译单元，内部调用一致改名）。
+set_source_files_properties(giac/src/libbf.c PROPERTIES COMPILE_DEFINITIONS
+    "mp_add=bf_mp_add;mp_sub=bf_mp_sub;mp_mul=bf_mp_mul")
+
 # ---------- dreamember NAPI 模块 ----------
 add_library(dreamember SHARED
     napi_init.cpp
