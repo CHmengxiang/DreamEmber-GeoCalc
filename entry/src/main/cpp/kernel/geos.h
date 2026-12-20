@@ -154,6 +154,10 @@ public:
     GeoPoint *p = nullptr;   // 轨迹点（依赖 q 运动）
     GeoPoint *q = nullptr;   // 路径点（q->path 非空）
     std::vector<double> pts; // 平铺采样 [x,y,...]
+    // 1.6.9 离散几何族：pts 按「每 4 个数一段」解释为互不相连的线段对
+    //（Voronoi/Delaunay/最小生成树/旅行商/凸包均返上游 GeoLocus，内部
+    // 以 MOVE_TO/LINE_TO 分段；本内核渲染走 MultiSeg 帧指令）
+    bool segPairs = false;
     // 内核重采样闭包（捕获 kernel；CopyGeoState 随重定义迁移）
     std::function<void(GeoLocus *)> locusCalc;
     void update() override { if (locusCalc) locusCalc(this); }
@@ -562,6 +566,12 @@ public:
     // 渲染 {"a", "b", "c"}；命令重放经 cmdArgs 重建
     std::vector<std::string> textParts;
 
+    // 1.6.9 子批四：线段标签列表（ShortestDistance 图论输入）。
+    // 元素为既有 GeoSegment 的标签；与 values/points/textParts 互斥。
+    // 自由列表经 <expression L={s1,s2}> 重放重建，依赖经 inputs 级联
+    std::vector<std::string> segRefs;
+    bool isSegList() const { return !segRefs.empty(); }
+
     // 嵌套/矩阵/依随列表的深拷贝（CopyState 重定义保位用；calc 闭包可拷，
     // 捕获的外部依赖指针由 inputs 注册保证不悬垂；ownSubs 递归深拷，
     // subs 指针按 ownSubs 位次重建——字面子指向拷贝后的新对象）
@@ -595,6 +605,7 @@ public:
         subPos = s.subPos;
         solveVar = s.solveVar;   // 1.5.7 Solve 符号解变量随深拷
         textParts = s.textParts; // 1.5.10 Split 文本列表随深拷
+        segRefs = s.segRefs;     // 1.6.9 线段标签列表随深拷
     }
 
     void update() override { if (calc) calc(this); }

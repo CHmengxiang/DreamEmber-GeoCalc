@@ -5,6 +5,7 @@
 #include <complex>
 #include <cctype>
 #include <cstdio>
+#include <functional>
 #include <random>
 #include <cstdlib>
 #include <vector>
@@ -460,6 +461,19 @@ bool IsCommandCallName(const std::string &n)
         "settooltipmode",
         // 1.6.8 翻案：StartRecord（全局轨迹录制开关，0/1 参）
         "startrecord",
+        // 1.6.9 离散几何族（点列表 → GeoLocus 分段折线）：convexhull/hull/
+        // voronoi/delaunaytriangulation（+ delaunay、delauneytriangulation
+        // 别名）/minimumspanningtree/travelingsalesman
+        "convexhull", "hull", "voronoi", "delaunaytriangulation", "delaunay",
+        "delauneytriangulation", "minimumspanningtree", "travelingsalesman",
+        // 1.6.9 子批二：数值/列表/三心与体育场
+        "crossratio", "divisorslist", "classes", "periods", "stadium",
+        "trilinear", "trianglecenter",
+        // 1.6.9 子批三：判定/随机点/区域最近点
+        "istangent", "isvertexform", "randompointin", "closestpointregion",
+        // 1.6.9 子批四：线段列表图论路径 + 区域求交
+        "shortestdistance", "intersectpath", "intersectregion",
+        "rigidpolygon",
         "if"   // 表达式级 If(条件,则,否则)：防快捷建点改写劫持（If(2>1,3)）
     };
     std::string low;
@@ -1880,6 +1894,59 @@ bool Expr::linearCoef(double &k, double &m) const
     k = 0.0;
     m = 0.0;
     return LinearCoefNode(root_.get(), k, m);
+}
+
+// 1.6.9 IsVertexForm：语法口径（上游 AlgoIsVertexForm.isVertexForm）
+// （1）剥加减常数项 →（2）剥乘常数 →（3）须为 (…)² 且底数为
+// x+C / C−x / x 的规范化一次式。纯语法判定，不做展开/因式分解。
+bool Expr::isVertexForm() const
+{
+    if (!root_) return false;
+    using Kind = Node::Kind;
+    std::function<bool(const Node *)> isConst = [&](const Node *n) {
+        if (!n) return true;
+        if (n->kind == Kind::Var || n->kind == Kind::YVar || n->kind == Kind::Param
+            || n->kind == Kind::Ref || n->kind == Kind::UserCall) {
+            return false;
+        }
+        if (!isConst(n->l.get()) || !isConst(n->r.get())) return false;
+        for (const auto &a : n->args) {
+            if (!isConst(a.get())) return false;
+        }
+        return true;
+    };
+    std::function<const Node *(const Node *)> stripAdd = [&](const Node *n) -> const Node * {
+        while (n && n->kind == Kind::Bin && (n->op == '+' || n->op == '-')) {
+            if (isConst(n->r.get())) { n = n->l.get(); continue; }
+            if (isConst(n->l.get())) { n = n->r.get(); continue; }
+            break;
+        }
+        return n;
+    };
+    std::function<const Node *(const Node *)> stripMul = [&](const Node *n) -> const Node * {
+        while (n && n->kind == Kind::Bin && n->op == '*') {
+            if (isConst(n->r.get())) { n = n->l.get(); continue; }
+            if (isConst(n->l.get())) { n = n->r.get(); continue; }
+            break;
+        }
+        return n;
+    };
+    // 规范化一次式：x / x+C / C−x / x−C
+    auto isNormLinear = [&](const Node *n) {
+        if (!n) return false;
+        if (n->kind == Kind::Var) return true;
+        if (n->kind != Kind::Bin || (n->op != '+' && n->op != '-')) return false;
+        if (n->op == '+') {
+            return (n->l->kind == Kind::Var && isConst(n->r.get()))
+                || (n->r->kind == Kind::Var && isConst(n->l.get()));
+        }
+        if (n->r->kind == Kind::Var && isConst(n->l.get())) return true;   // C−x
+        return n->l->kind == Kind::Var && isConst(n->r.get());             // x−C
+    };
+    const Node *e = stripMul(stripAdd(root_.get()));
+    if (!e || e->kind != Kind::Bin || e->op != '^') return false;
+    if (!e->r || e->r->kind != Kind::Num || std::fabs(e->r->num - 2.0) > 1e-12) return false;
+    return isNormLinear(stripAdd(e->l.get()));
 }
 
 // 顶层比较/逻辑（< L > G = N & | ~）→ 布尔对象（1.0.6.4）

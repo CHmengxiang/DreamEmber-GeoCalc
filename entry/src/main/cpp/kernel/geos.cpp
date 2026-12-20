@@ -679,6 +679,16 @@ std::string GeoList::valueText() const
         if (points.size() > 10) s += ", …";
         return s + "}";
     }
+    // 1.6.9 子批四：线段标签列表 {s1, s2, …}（先于 values.empty()）
+    if (!segRefs.empty()) {
+        std::string s = "{";
+        for (size_t i = 0; i < segRefs.size() && i < 10; ++i) {
+            if (i > 0) s += ", ";
+            s += segRefs[i];
+        }
+        if (segRefs.size() > 10) s += ", …";
+        return s + "}";
+    }
     // 1.5.10 修复包 Split 文本列表：{"a", "b", "c"}（GGB 文本列表口径；
     // 必须先于 values.empty()——文本列表 values 恒空）
     if (!textParts.empty()) {

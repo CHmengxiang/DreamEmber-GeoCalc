@@ -92,6 +92,9 @@ public:
     bool linearCoef(double &k, double &m) const;
     // 顶层是否为比较/逻辑节点（1.0.6.4 布尔对象标记：代数区显示 true/false）
     bool isBoolLike() const;
+    // 1.6.9 IsVertexForm：语法判定是否为「顶点式」a(x+c)²+d（上游
+    // AlgoIsVertexForm 口径：剥常数项/常数因子后须为 (x+C)² 或 (C−x)²）
+    bool isVertexForm() const;
     // 同上，仅判定（不含常数式的歧义时也返回 true，k=0 表示水平线）
     bool linearCoef() const
     {
