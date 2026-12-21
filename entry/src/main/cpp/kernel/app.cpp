@@ -27054,6 +27054,973 @@ bool Kernel::tryCommand(const std::string &cmdLower, const std::string &args,
         return true;
     }
 
+    // ---- 1.6.10 海龟绘图族（上游 kernel/scripting/* + GeoTurtle/DrawTurtle）----
+    // Turtle[] 建龟（零实参；上游 CmdTurtle：n>0 报参数数错）；其余六条
+    //（TurtleForward/Back/Left/Right/Up/Down[Turtle, 数值?]）操作既有龟、
+    // 无产物（上游 perform 返回 args 本身=无新对象口径）。左转弧度×180/π
+    // 转上游度数口径。
+    if (cmdLower == "turtle") {
+        if (!a.empty()) {
+            lastError = "Turtle 需要（海龟）";
+            made = nullptr;
+            return true;
+        }
+        auto t = std::make_unique<GeoTurtle>();
+        t->cmdName = "Turtle";
+        made = std::move(t);
+        return true;
+    }
+    if (cmdLower == "turtleforward" || cmdLower == "turtleback"
+        || cmdLower == "turtleleft" || cmdLower == "turtleright"
+        || cmdLower == "turtleup" || cmdLower == "turtledown") {
+        const bool turnCmd = cmdLower == "turtleleft" || cmdLower == "turtleright";
+        const bool penCmd = cmdLower == "turtleup" || cmdLower == "turtledown";
+        const bool needNum = !penCmd;   // Up/Down 只收海龟实参
+        if (a.size() < 1 || (needNum && a.size() != 2)) {
+            static const char *errNames[] = {
+                "TurtleForward 需要（海龟, 数值）", "TurtleBack 需要（海龟, 数值）",
+                "TurtleLeft 需要（海龟, 数值）", "TurtleRight 需要（海龟, 数值）",
+                "TurtleUp 需要（海龟）", "TurtleDown 需要（海龟）"};
+            int which = 0;
+            if (cmdLower == "turtleback") which = 1;
+            else if (cmdLower == "turtleleft") which = 2;
+            else if (cmdLower == "turtleright") which = 3;
+            else if (cmdLower == "turtleup") which = 4;
+            else if (cmdLower == "turtledown") which = 5;
+            lastError = errNames[which];
+            made = nullptr;
+            return true;
+        }
+        GeoTurtle *T = dynamic_cast<GeoTurtle *>(lookup(a[0]));
+        if (!T) {
+            lastError = "需要海龟对象（Turtle 命令创建）";
+            made = nullptr;
+            return true;
+        }
+        if (penCmd) {
+            T->penDown = (cmdLower == "turtledown");
+            return true;   // 无产物命令
+        }
+        double d = 0;
+        if (!numArg(a[1], d)) {
+            lastError = "第二参数须为数值";
+            made = nullptr;
+            return true;
+        }
+        if (cmdLower == "turtleforward") T->forward(d);
+        else if (cmdLower == "turtleback") T->forward(-d);
+        else if (cmdLower == "turtleleft") T->turn(d * M_PI / 180.0);
+        else T->turn(-d * M_PI / 180.0);
+        return true;   // 无产物命令（上游 perform 返 args=无新对象）
+    }
+
+    // ---- 1.6.10 交互控件族（上游 TABLE_SCRIPTING：Button/Checkbox/Textfield）----
+    // Button[caption]/Button[]：屏幕绝对坐标家具控件（上游 CmdButton：
+    // insets.left+12, insets.top+56+48×同族堆叠数；我方 insets 取 0）。
+    // caption 为文本字面量或 GeoText 对象。
+    if (cmdLower == "button") {
+        if (a.size() > 1) {
+            lastError = "Button 需要（caption）或（无）";
+            made = nullptr;
+            return true;
+        }
+        auto b = std::make_unique<GeoButton>();
+        b->cmdName = "Button";
+        b->cmdArgs = a;
+        if (a.size() == 1) {
+            std::string cap = unquote(a[0]);
+            // 转义反转义（上游命令解析器口径：' + BS + BS + Q + ' → "' + '、'
+            // ' + BS + BS + BS + BS + ' → ' + BS + '）
+            {
+                std::string u;
+                u.reserve(cap.size());
+                for (size_t ci = 0; ci < cap.size(); ++ci) {
+                    if (cap[ci] == '\\') {
+                        const char nx = cap[ci + 1];
+                        if (nx == 34 || nx == '\\') {
+                            u += nx;
+                            ++ci;
+                            continue;
+                        }
+                    }
+                    u += cap[ci];
+                }
+                cap = u;
+            }
+            if (cap.empty() && !a[0].empty() && a[0].front() != '{') {
+                // 非字面量文本引用：查文本对象
+                if (GeoText *t = dynamic_cast<GeoText *>(lookup(a[0]))) cap = t->text;
+            }
+            b->caption = cap;
+        }
+        // 堆叠 y（上游 STACK_OFFSET_Y=48 × 既有控件数）
+        int stack = 0;
+        for (auto &g : geos_) {
+            if (g->type() == GeoType::Button
+                || g->type() == GeoType::InputBox) ++stack;
+        }
+        b->screenX = 12.0;
+        b->screenY = 56.0 + 48.0 * stack;
+        made = std::move(b);
+        return true;
+    }
+    // Checkbox[caption, list]/[caption]/[list]/[]：复用 GeoBoolean 勾选态
+    //（上游 CmdCheckbox：查 label 既有布尔对象，无则建 true 值；caption
+    // 设标签可见；list 成员挂 condShow 条件显隐）。
+    if (cmdLower == "checkbox") {
+        std::string caption;
+        GeoList *hideList = nullptr;
+        bool lit = false;
+        bool labelHide = false;   // 隐藏列表为对象标签形态 {A1, B2}
+        if (a.size() == 2) {
+            if (a[0].front() == '"') caption = unquote(a[0]);
+            else if (GeoText *t = dynamic_cast<GeoText *>(lookup(a[0])))
+                caption = t->text;
+            else {
+                lastError = "Checkbox 第一参须为文本";
+                made = nullptr;
+                return true;
+            }
+            // 隐藏列表可收对象标签（{A1, B2}，上游 GeoList 同款）或
+            // 数值字面量（listArg）；标签形态手工解析
+            if (a[1].size() >= 2 && a[1].front() == '{' && a[1].back() == '}') {
+                hideList = nullptr;
+                labelHide = true;
+            } else {
+                hideList = listArg(a[1], lit);
+                if (!hideList) { made = nullptr; return true; }
+            }
+        } else if (a.size() == 1) {
+            if (a[0].front() == '"') caption = unquote(a[0]);
+            else if (dynamic_cast<GeoText *>(lookup(a[0]))) {
+                if (GeoText *t = dynamic_cast<GeoText *>(lookup(a[0])))
+                    caption = t->text;
+            } else if (a[0].size() >= 2 && a[0].front() == '{' && a[0].back() == '}') {
+                labelHide = true;   // {A1, B2} 标签列表形态
+            } else {
+                hideList = listArg(a[0], lit);
+                if (!hideList) { made = nullptr; return true; }
+            }
+        } else if (a.size() > 2) {
+            lastError = "Checkbox 需要（caption, 列表）最多两参";
+            made = nullptr;
+            return true;
+        }
+        GeoBoolean *gb = dynamic_cast<GeoBoolean *>(lookup(name));
+        const bool fresh = gb == nullptr;
+        if (fresh) {
+            auto b = std::make_unique<GeoBoolean>();
+            b->value = 1.0;
+            b->visible = true;
+            made = std::move(b);
+            gb = static_cast<GeoBoolean *>(made.get());
+        } else if (gb->type() != GeoType::Boolean) {
+            lastError = "标签已是其他类型对象";
+            made = nullptr;
+            return true;
+        }
+        if (!caption.empty()) {
+            gb->labelVisible = true;
+            gb->caption = caption;
+        }
+        if (hideList) {
+            // 上游 listToHide 成员挂 condShow=checkbox（勾选态控显隐）
+            for (double e : hideList->values) {
+                GeoElement *g = lookup(std::to_string(e));
+                if (g) g->condShow = name;
+            }
+        } else if (labelHide) {
+            // 2 参形态读 a[1]，1 参形态读 a[0]
+            const std::string &lst = a.size() == 2 ? a[1] : a[0];
+            const std::string inner = lst.size() >= 2 ? lst.substr(1, lst.size() - 2)
+                                                      : std::string();
+            size_t st = 0;
+            while (st <= inner.size()) {
+                size_t cm = inner.find(',', st);
+                std::string el = Trim(cm == std::string::npos
+                    ? inner.substr(st) : inner.substr(st, cm - st));
+                if (!el.empty() && lookup(el)) lookup(el)->condShow = name;
+                if (cm == std::string::npos) break;
+                st = cm + 1;
+            }
+        }
+        if (!fresh) made = nullptr;   // 复用既有对象，无新产物
+        return true;
+    }
+    // Textfield[linkedGeo]/Textfield[]：上游 CmdTextfield（枚举名 Textfield，
+    // 处理器类名错位 InputBox 语义）——绑定对象或自由文本框。
+    if (cmdLower == "textfield") {
+        if (a.size() > 1) {
+            lastError = "Textfield 需要（对象）或（无）";
+            made = nullptr;
+            return true;
+        }
+        auto ib = std::make_unique<GeoInputBox>();
+        ib->cmdName = "Textfield";
+        ib->cmdArgs = a;
+        if (a.size() == 1) {
+            GeoElement *g = lookup(a[0]);
+            if (!g) {
+                lastError = "Textfield 绑定对象不存在: " + a[0];
+                made = nullptr;
+                return true;
+            }
+            ib->linkedGeo = a[0];
+            // linkedGeo 为 UI 绑定（上游同款：非构造依赖——绑定对象改值
+            // 不被依赖规则拦截，值列渲染期现查）
+        }
+        int stack = 0;
+        for (auto &g : geos_) {
+            if (g->type() == GeoType::Button
+                || g->type() == GeoType::InputBox) ++stack;
+        }
+        ib->screenX = 12.0;
+        ib->screenY = 56.0 + 48.0 * stack;
+        made = std::move(ib);
+        return true;
+    }
+
+
+    // ---- 1.6.10 金融族（上游 AlgoFinancial / CmdFinancial*）----
+    // Excel 金融函数口径：pmt * (1 + rate*pmtType) * ((1+rate)^n - 1)/rate
+    //   + pv*(1+rate)^n + fv = 0；rate==0 时退化为 pmt*nper + pv + fv = 0。
+    // 实参解析：数值字面量或数值对象引用（上游 isGeoNumeric 口径）。
+    auto finNum = [&](size_t i, double &v, GeoNumeric *&ref) -> bool {
+        ref = nullptr;
+        // 数值对象引用优先（上游 isGeoNumeric 口径）：注册依赖随动
+        GeoElement *g = lookup(a[i]);
+        GeoNumeric *n = g ? dynamic_cast<GeoNumeric *>(g) : nullptr;
+        if (n) { v = n->value; ref = n; return true; }
+        // 字面量/表达式
+        return numArg(a[i], v);
+    };
+    // pmtFactor（上游同名）：(1+rate*pmtType)*((1+rate)^nper-1)/rate
+    auto finFactor = [](double rate, double nper, double pmtType) -> double {
+        return (1 + rate * pmtType) * (std::pow(1 + rate, nper) - 1) / rate;
+    };
+    // Rate 求解（上游 BrentSolver+NewtonSolver）：本内核以二分法等价
+    // 替代（文档化口径差异）——区间搜索同上游（无 guess：min=0,
+    // max=0.001 起步单边扩 max+=0.05 至 max<1 找变号；signum(0)=0
+    // 使上游循环继续，我方 0 符号视为失败），二分 100 次容差 1e-12；
+    // rate==1/无穷/NaN → 回退 0.1（上游同款兜底）。
+    auto finSolveRate = [&](double nper, double pmt, double pv, double fv,
+                           double pmtType) -> double {
+        auto f = [&](double r) -> double {
+            if (r == 0) return pmt * nper + pv + fv;
+            return pmt * (1 + r * pmtType) * (std::pow(1 + r, nper) - 1) / r
+                + pv * std::pow(1 + r, nper) + fv;
+        };
+        auto sgn = [](double x) -> double {
+            if (x > 0) return 1;
+            if (x < 0) return -1;
+            return 0;
+        };
+        double min = 0, max = 0.001;
+        double minSign = sgn(f(min)), maxSign = sgn(f(max));
+        while (minSign == maxSign && max < 1) {
+            max += 0.05;
+            maxSign = sgn(f(max));
+        }
+        if (minSign == 0 || maxSign == 0 || minSign == maxSign) {
+            return NAN;   // 无变号区间 → 上游 Brent 失败走 Newton，仍败 undefined
+        }
+        for (int it = 0; it < 100; ++it) {
+            double mid = 0.5 * (min + max);
+            double fm = f(mid);
+            if (fm == 0) return mid;
+            if (sgn(fm) == minSign) min = mid;
+            else max = mid;
+            if (max - min < 1e-12) break;
+        }
+        double r = 0.5 * (min + max);
+        if (r == 1 || !std::isfinite(r)) r = 0.1;
+        return r;
+    };
+    // FutureValue[rate, nper, pmt[, pv[, fv]]]
+    //（上游 CmdFinancialFV：3/4/5 参；pv 缺省 0（上游 setPV 对 FV
+    // 特例），fv 缺省 0；无 pmtType 参）
+    if (cmdLower == "futurevalue" && a.size() >= 3 && a.size() <= 5) {
+        double rate = 0, nper = 0, pmt = 0, pv = 0, pmtType = 0;
+        GeoNumeric *rN = nullptr, *nP = nullptr, *mN = nullptr;
+        GeoNumeric *vN = nullptr, *tN = nullptr;
+        if (!(finNum(0, rate, rN))) { lastError = "FutureValue 第一参数须为数值"; made = nullptr; return true; }
+        if (!(finNum(1, nper, nP))) { lastError = "FutureValue 第二参数须为数值"; made = nullptr; return true; }
+        if (!(finNum(2, pmt, mN))) { lastError = "FutureValue 第三参数须为数值"; made = nullptr; return true; }
+        if (a.size() >= 4 && !(finNum(3, pv, vN))) { lastError = "FutureValue 第四参数须为数值"; made = nullptr; return true; }
+        if (a.size() >= 5) {
+            double t = 0;
+            if (!(finNum(4, t, tN))) { lastError = "FutureValue 第五参数须为数值"; made = nullptr; return true; }
+            if (t != 0 && t != 1) { lastError = "FutureValue 第五参数 pmtType 须为 0 或 1"; made = nullptr; return true; }
+            pmtType = t;
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->cmdName = "FutureValue";
+        n->cmdArgs = a;
+        n->isFree = false;
+        if (rN) n->inputs.push_back(rN);
+        if (nP) n->inputs.push_back(nP);
+        if (mN) n->inputs.push_back(mN);
+        if (vN) n->inputs.push_back(vN);
+        if (tN) n->inputs.push_back(tN);
+        GeoNumeric *R = rN, *NP = nP, *MN = mN, *VN = vN, *TN = tN;
+        int argc = (int)a.size();
+        n->calc = [R, NP, MN, VN, TN, argc, rate, nper, pmt, pv, pmtType, finFactor]() -> double {
+            double rt = R ? R->value : rate;
+            double np = NP ? NP->value : nper;
+            double pm = MN ? MN->value : pmt;
+            double pv2 = VN ? VN->value : pv;
+            double pt = (argc >= 5 && TN) ? TN->value : pmtType;
+            if (rt == 0) return -pm * np - pv2;
+            return -pm * finFactor(rt, np, pt)
+                   - pv2 * std::pow(1 + rt, np);
+        };
+        n->update();
+        made = std::move(n);
+        return true;
+    }
+    // PresentValue[rate, nper, pmt[, fv]]
+    //（上游 CmdFinancialPV：3 参 pmt、4 参 fv；3 参 pv=null → 上游
+    // setPV 非 FV 特例失败 undefined——忠实保留该口径）
+    if (cmdLower == "presentvalue" && a.size() >= 3 && a.size() <= 5) {
+        double rate = 0, nper = 0, pmt = 0, fv = 0, pmtType = 0;
+        GeoNumeric *rN = nullptr, *nP = nullptr, *mN = nullptr;
+        GeoNumeric *fN = nullptr, *tN = nullptr;
+        if (!(finNum(0, rate, rN))) { lastError = "PresentValue 第一参数须为数值"; made = nullptr; return true; }
+        if (!(finNum(1, nper, nP))) { lastError = "PresentValue 第二参数须为数值"; made = nullptr; return true; }
+        if (!(finNum(2, pmt, mN))) { lastError = "PresentValue 第三参数须为数值"; made = nullptr; return true; }
+        if (a.size() >= 4 && !(finNum(3, fv, fN))) { lastError = "PresentValue 第四参数须为数值"; made = nullptr; return true; }
+        if (a.size() >= 5) {
+            double t = 0;
+            if (!(finNum(4, t, tN))) { lastError = "PresentValue 第五参数须为数值"; made = nullptr; return true; }
+            if (t != 0 && t != 1) { lastError = "PresentValue 第五参数 pmtType 须为 0 或 1"; made = nullptr; return true; }
+            pmtType = t;
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->cmdName = "PresentValue";
+        n->cmdArgs = a;
+        n->isFree = false;
+        if (rN) n->inputs.push_back(rN);
+        if (nP) n->inputs.push_back(nP);
+        if (mN) n->inputs.push_back(mN);
+        if (fN) n->inputs.push_back(fN);
+        if (tN) n->inputs.push_back(tN);
+        GeoNumeric *R = rN, *NP = nP, *MN = mN, *FN = fN, *TN = tN;
+        int argc = (int)a.size();
+        n->calc = [R, NP, MN, FN, TN, argc, rate, nper, pmt, fv, pmtType, finFactor]() -> double {
+            double rt = R ? R->value : rate;
+            double np = NP ? NP->value : nper;
+            double pm = MN ? MN->value : pmt;
+            double f = FN ? FN->value : fv;
+            double pt = (argc >= 5 && TN) ? TN->value : pmtType;
+            if (rt == 0) return -pm * np - f;
+            return (-f - pm * finFactor(rt, np, pt))
+                   / std::pow(1 + rt, np);
+        };
+        n->update();
+        made = std::move(n);
+        return true;
+    }
+    // Payment[rate, nper, pv[, fv[, pmtType]]]
+    //（上游 CmdFinancialPmt：3 参 pv、4 参 fv、5 参 pmtType(0/1)；pmt
+    // 为被解对象）
+    if (cmdLower == "payment" && a.size() >= 3 && a.size() <= 5) {
+        double rate = 0, nper = 0, pv = 0, fv = 0, pmtType = 0;
+        GeoNumeric *rN = nullptr, *nP = nullptr, *vN = nullptr;
+        GeoNumeric *fN = nullptr, *tN = nullptr;
+        if (!(finNum(0, rate, rN))) { lastError = "Payment 第一参数须为数值"; made = nullptr; return true; }
+        if (!(finNum(1, nper, nP))) { lastError = "Payment 第二参数须为数值"; made = nullptr; return true; }
+        if (!(finNum(2, pv, vN))) { lastError = "Payment 第三参数须为数值"; made = nullptr; return true; }
+        if (a.size() >= 4 && !(finNum(3, fv, fN))) { lastError = "Payment 第四参数须为数值"; made = nullptr; return true; }
+        if (a.size() >= 5) {
+            double t = 0;
+            if (!(finNum(4, t, tN))) { lastError = "Payment 第五参数须为数值"; made = nullptr; return true; }
+            if (t != 0 && t != 1) { lastError = "Payment 第五参数 pmtType 须为 0 或 1"; made = nullptr; return true; }
+            pmtType = t;
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->cmdName = "Payment";
+        n->cmdArgs = a;
+        n->isFree = false;
+        if (rN) n->inputs.push_back(rN);
+        if (nP) n->inputs.push_back(nP);
+        if (vN) n->inputs.push_back(vN);
+        if (fN) n->inputs.push_back(fN);
+        if (tN) n->inputs.push_back(tN);
+        GeoNumeric *R = rN, *NP = nP, *VN = vN, *FN = fN, *TN = tN;
+        int argc = (int)a.size();
+        n->calc = [R, NP, VN, FN, TN, argc, rate, nper, pv, fv, pmtType, finFactor]() -> double {
+            double rt = R ? R->value : rate;
+            double np = NP ? NP->value : nper;
+            double pv2 = VN ? VN->value : pv;
+            double f = FN ? FN->value : fv;
+            double pt = (argc >= 5 && TN) ? TN->value : pmtType;
+            if (rt == 0) return -(pv2 + f) / np;
+            return (-f - pv2 * std::pow(1 + rt, np))
+                   / finFactor(rt, np, pt);
+        };
+        n->update();
+        made = std::move(n);
+        return true;
+    }
+    // Rate    // Rate[nper, pmt, pv[, fv[, guess]]]
+    //（上游 CmdFinancialRate：3/4/5 参；rate 为被解对象；上游
+    // BrentSolver+NewtonSolver，本内核二分法等价替代——文档化口径）
+    if (cmdLower == "rate" && a.size() >= 3 && a.size() <= 5) {
+        double nper = 0, pmt = 0, pv = 0, fv = 0, guess = 0.1;
+        GeoNumeric *nP = nullptr, *mN = nullptr, *vN = nullptr;
+        GeoNumeric *fN = nullptr, *gN = nullptr;
+        if (!(finNum(0, nper, nP))) { lastError = "Rate 第一参数须为数值"; made = nullptr; return true; }
+        if (!(finNum(1, pmt, mN))) { lastError = "Rate 第二参数须为数值"; made = nullptr; return true; }
+        if (!(finNum(2, pv, vN))) { lastError = "Rate 第三参数须为数值"; made = nullptr; return true; }
+        if (a.size() >= 4 && !(finNum(3, fv, fN))) { lastError = "Rate 第四参数须为数值"; made = nullptr; return true; }
+        if (a.size() >= 5 && !(finNum(4, guess, gN))) { lastError = "Rate 第五参数须为数值"; made = nullptr; return true; }
+        auto n = std::make_unique<GeoNumeric>();
+        n->cmdName = "Rate";
+        n->cmdArgs = a;
+        n->isFree = false;
+        if (nP) n->inputs.push_back(nP);
+        if (mN) n->inputs.push_back(mN);
+        if (vN) n->inputs.push_back(vN);
+        if (fN) n->inputs.push_back(fN);
+        if (gN) n->inputs.push_back(gN);
+        GeoNumeric *NP = nP, *MN = mN, *VN = vN, *FN = fN, *GN = gN;
+        int argc = (int)a.size();
+        n->calc = [NP, MN, VN, FN, argc, nper, pmt, pv, fv, finSolveRate]() -> double {
+            double np = NP ? NP->value : nper;
+            double pm = MN ? MN->value : pmt;
+            double pv2 = VN ? VN->value : pv;
+            double f = (argc >= 4 && FN) ? FN->value : fv;
+            return finSolveRate(np, pm, pv2, f, 0);
+        };
+        n->update();
+        made = std::move(n);
+        return true;
+    }
+
+    // ---- 1.6.10 其它族（Corner/CornerThreeD/DynamicCoordinates/PathParameter）----    // ---- 1.6.10 其它族（Corner/CornerThreeD/DynamicCoordinates/PathParameter）----
+    // Corner[Image, n]：图片四角（上游 GeoImage.calculateCornerPoint：
+    // 1=A 左上 2=B 右上 3=C 右下 4=D 左下）。我方 GeoImage 以中心
+    // (x,y)+世界尺寸 (w,h) 存储——四角 = 中心±半。
+    // Corner[Polygon, n]：多边形顶点（上游 AlgoVertexPolygon，序号 1 起，
+    // 越界 undefined）。
+    // Corner[Segment, n]：线段端点（上游 AlgoVertexSegment——round(n)==2
+    // 取终点，否则取起点）。
+    // Corner[n, n]：绘图板四角（上游 AlgoDrawingPadCorner——1=左下
+    // (zeroX,ymin) 2=右下 3=右上 4=左上；zeroX=wx(-1) 同款 1px 外扩）。
+    if (cmdLower == "corner" && a.size() == 2) {
+        GeoElement *o0 = lookup(a[0]);
+        if (GeoImage *img = dynamic_cast<GeoImage *>(o0)) {
+            double idx = 0;
+            if (!numArg(a[1], idx)) { lastError = "Corner 第二参数须为数值"; made = nullptr; return true; }
+            int i = (int)idx;
+            if (i < 1 || i > 4) { lastError = "Corner 序号须为 1-4"; made = nullptr; return true; }
+            auto p = std::make_unique<GeoPoint>();
+            p->isFree = false;
+            p->cmdName = "Corner";
+            p->cmdArgs = a;
+            p->inputs.push_back(img);
+            GeoImage *IM = img;
+            p->calc = [IM, i](GeoPoint *q) {
+                const double hx = IM->w / 2, hy = IM->h / 2;
+                switch (i) {
+                case 1: q->x = IM->x - hx; q->y = IM->y - hy; break;
+                case 2: q->x = IM->x + hx; q->y = IM->y - hy; break;
+                case 3: q->x = IM->x + hx; q->y = IM->y + hy; break;
+                default: q->x = IM->x - hx; q->y = IM->y + hy; break;
+                }
+            };
+            p->update();
+            made = std::move(p);
+            return true;
+        }
+        if (GeoPolygon *pg = dynamic_cast<GeoPolygon *>(o0)) {
+            double idx = 0;
+            if (!numArg(a[1], idx)) { lastError = "Corner 第二参数须为数值"; made = nullptr; return true; }
+            int i = (int)idx - 1;
+            if (i < 0 || i >= (int)pg->verts.size()) {
+                lastError = "Corner 顶点序号越界";
+                made = nullptr;
+                return true;
+            }
+            auto p = std::make_unique<GeoPoint>();
+            p->isFree = false;
+            p->cmdName = "Corner";
+            p->cmdArgs = a;
+            p->inputs.push_back(pg);
+            GeoPoint *V = pg->verts[i];
+            p->calc = [V](GeoPoint *q) { q->x = V->x; q->y = V->y; };
+            p->update();
+            made = std::move(p);
+            return true;
+        }
+        if (GeoSegment *sg = dynamic_cast<GeoSegment *>(o0)) {
+            double idx = 0;
+            if (!numArg(a[1], idx)) { lastError = "Corner 第二参数须为数值"; made = nullptr; return true; }
+            auto p = std::make_unique<GeoPoint>();
+            p->isFree = false;
+            p->cmdName = "Corner";
+            p->cmdArgs = a;
+            p->inputs.push_back(sg);
+            GeoPoint *S = sg->p1, *E = sg->p2;
+            bool endp = std::round(idx) == 2;
+            p->calc = [S, E, endp](GeoPoint *q) {
+                q->x = endp ? E->x : S->x;
+                q->y = endp ? E->y : S->y;
+            };
+            p->update();
+            made = std::move(p);
+            return true;
+        }
+        double v1 = 0, v2 = 0;
+        if (numArg(a[0], v1) && numArg(a[1], v2) && (int)v2 >= 1 && (int)v2 <= 4) {
+            auto p = std::make_unique<GeoPoint>();
+            p->isFree = false;
+            p->cmdName = "Corner";
+            p->cmdArgs = a;
+            p->calc = [this, v1, v2](GeoPoint *q) {
+                const double zeroX = view.wx(-1), zeroY = view.wy(-1);
+                const double xmax = view.wx(view.width + 1);
+                const double ymin = view.wy(view.height + 1);
+                (void)v1;
+                switch ((int)v2) {
+                case 1: q->x = zeroX; q->y = ymin; break;
+                case 2: q->x = xmax; q->y = ymin; break;
+                case 3: q->x = xmax; q->y = zeroY; break;
+                default: q->x = zeroX; q->y = zeroY; break;
+                }
+            };
+            p->update();
+            made = std::move(p);
+            return true;
+        }
+        lastError = "Corner 实参须为（图片/多边形/线段, 序号）或（视图号, 角序号）";
+        made = nullptr;
+        return true;
+    }
+    // CornerThreeD[圆锥曲线截面]：上游 AlgoCornerConicSection——4 角点
+    //（bottom0/bottom1/top0/top1 = 截面参数域端点）。我方 GeoConic3
+    //（Intersect(平面, 球/圆柱/圆锥) 产物）kind 0/1=椭圆：4 角 = 中心±U/±V
+    //（参数 0/π/2/3π/2 采样）；kind 2/5=直线对：两线端点。四产物按上游
+    // 多输出口径（首产物命名，余 cmdIndex 1-3）。
+    if (cmdLower == "cornerthreed" && a.size() == 1) {
+        GeoConic3 *cs = dynamic_cast<GeoConic3 *>(lookup(a[0]));
+        GeoCircle3 *cc = !cs ? dynamic_cast<GeoCircle3 *>(lookup(a[0])) : nullptr;
+        if ((!cs && !cc) || (cs && !cs->defined())
+            || (cc && !(std::isfinite(cc->cx) && std::isfinite(cc->r) && cc->r > 0))) {
+            lastError = "CornerThreeD 需要已定义的圆锥曲线截面";
+            made = nullptr;
+            return true;
+        }
+        auto mkPt = [&](int idx) {
+            auto p = std::make_unique<GeoPoint>();
+            p->is3D = true;
+            p->isFree = false;
+            p->cmdName = "CornerThreeD";
+            p->cmdArgs = a;
+            p->cmdIndex = idx;
+            if (cs) p->inputs.push_back(cs);
+            if (cc) p->inputs.push_back(cc);
+            GeoConic3 *C = cs;
+            GeoCircle3 *CC = cc;
+            p->calc = [C, CC, idx](GeoPoint *q) {
+                if (C) {
+                if (C->kind == 0 || C->kind == 1) {
+                    switch (idx) {
+                    case 0: q->x = C->cx - C->ux; q->y = C->cy - C->uy; q->z = C->cz - C->uz; break;
+                    case 1: q->x = C->cx + C->ux; q->y = C->cy + C->uy; q->z = C->cz + C->uz; break;
+                    case 2: q->x = C->cx - C->vx; q->y = C->cy - C->vy; q->z = C->cz - C->vz; break;
+                    default: q->x = C->cx + C->vx; q->y = C->cy + C->vy; q->z = C->cz + C->vz; break;
+                    }
+                } else if (C->kind == 2 || C->kind == 5) {
+                    switch (idx) {
+                    case 0: q->x = C->p1x; q->y = C->p1y; q->z = C->p1z; break;
+                    case 1: q->x = C->p2x; q->y = C->p2y; q->z = C->p2z; break;
+                    default: q->x = C->p1x; q->y = C->p1y; q->z = C->p1z; break;
+                    }
+                } else {
+                    q->x = q->y = q->z = NAN;
+                }
+                return;
+            }
+            // GeoCircle3（平面∩球/球∩球 圆）：平面基正交基 e1/e2，法向 n；
+            // 4 角 = 中心 ± r·e1 / ± r·e2（参数 0/π/2/3π/2）
+            if (!CC) { q->x = q->y = q->z = NAN; return; }
+            const double r = CC->r;
+            // 正交基：e1 = 任意⊥n（最小分量法），e2 = n×e1
+            double ax, ay, az;
+            const double nx = CC->nx, ny = CC->ny, nz = CC->nz;
+            if (fabs(nx) <= fabs(ny) && fabs(nx) <= fabs(nz)) { ax = 0; ay = nz; az = -ny; }
+            else if (fabs(ny) <= fabs(nz)) { ax = -nz; ay = 0; az = nx; }
+            else { ax = ny; ay = -nx; az = 0; }
+            const double al = sqrt(ax * ax + ay * ay + az * az);
+            if (!(al > 1e-12)) { q->x = q->y = q->z = NAN; return; }
+            ax /= al; ay /= al; az /= al;
+            const double bx = ny * az - nz * ay, by = nz * ax - nx * az, bz = nx * ay - ny * ax;
+            switch (idx) {
+            case 0: q->x = CC->cx - r * ax; q->y = CC->cy - r * ay; q->z = CC->cz - r * az; break;
+            case 1: q->x = CC->cx + r * ax; q->y = CC->cy + r * ay; q->z = CC->cz + r * az; break;
+            case 2: q->x = CC->cx - r * bx; q->y = CC->cy - r * by; q->z = CC->cz - r * bz; break;
+            default: q->x = CC->cx + r * bx; q->y = CC->cy + r * by; q->z = CC->cz + r * bz; break;
+            }
+        };
+            p->update();
+            return p;
+        };
+        made = mkPt(0);
+        extras_.push_back(mkPt(1));
+        extras_.push_back(mkPt(2));
+        extras_.push_back(mkPt(3));
+        return true;
+    }
+    // DynamicCoordinates[点, x, y]：上游 AlgoDynamicCoordinates——M=(x,y)
+    // 依随点 P 与两数值（上游要求 P 可动；x/y 非有限 → undefined）。
+    // 4 参 3D 形态上游有、我方 2D 口径仅 3 参。
+    if (cmdLower == "dynamiccoordinates" && a.size() == 3) {
+        GeoPoint *P = dynamic_cast<GeoPoint *>(lookup(a[0]));
+        if (!P || !P->isFree) {
+            lastError = "DynamicCoordinates 第一参数须为可动点";
+            made = nullptr;
+            return true;
+        }
+        double x = 0, y = 0;
+        GeoNumeric *xN = nullptr, *yN = nullptr;
+        if (!(finNum(1, x, xN))) { lastError = "DynamicCoordinates 第二参数须为数值"; made = nullptr; return true; }
+        if (!(finNum(2, y, yN))) { lastError = "DynamicCoordinates 第三参数须为数值"; made = nullptr; return true; }
+        auto p = std::make_unique<GeoPoint>();
+        p->isFree = false;
+        p->cmdName = "DynamicCoordinates";
+        p->cmdArgs = a;
+        p->inputs.push_back(P);
+        p->inputs.push_back(xN);
+        p->inputs.push_back(yN);
+        GeoPoint *PP = P;
+        GeoNumeric *XN = xN, *YN = yN;
+        p->calc = [PP, XN, YN, x, y](GeoPoint *q) {
+            const double xv = XN ? XN->value : x;
+            const double yv = YN ? YN->value : y;
+            if (!std::isfinite(xv) || !std::isfinite(yv)) {
+                q->x = NAN; q->y = NAN;
+                return;
+            }
+            q->x = xv;
+            q->y = yv;
+        };
+        p->update();
+        made = std::move(p);
+        return true;
+    }
+    // PathParameter[路径上的点]：上游 AlgoPathParameter——归一化路径
+    // 参数（PathNormalizer.toNormalizedPathParameter 口径）：线段/向量
+    // [0,1]；直线 (-∞,+∞) 经 inverseInfFunction；射线 [0,+∞)；圆
+    // [0,2π]；函数=当前视图 x 域（我方 GeoFunction 无存储域，文档化近似）；
+    // 多边形 [0, 边数]。点不在路径（path==null）→ undefined。
+    if (cmdLower == "pathparameter" && a.size() == 1) {
+        GeoPoint *P = dynamic_cast<GeoPoint *>(lookup(a[0]));
+        if (!P || !P->path) {
+            lastError = "PathParameter 需要路径上的点";
+            made = nullptr;
+            return true;
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->cmdName = "PathParameter";
+        n->cmdArgs = a;
+        n->isFree = false;
+        n->inputs.push_back(P);
+        n->inputs.push_back(P->path);
+        GeoPoint *PP = P;
+        n->calc = [this, PP]() -> double {
+            if (!PP->path) return NAN;
+            const double t = PP->pathParam;
+            double v = NAN;
+            switch (PP->path->type()) {
+            case GeoType::Segment:
+            case GeoType::Vector: {
+                v = std::max(0.0, std::min(1.0, t));
+                break;
+            }
+            case GeoType::Line: {
+                auto invInf = [](double z) -> double {
+                    if (!std::isfinite(z)) return z > 0 ? 1.0 : 0.0;
+                    if (z >= 0) return z / (1 + z);
+                    return z / (1 - z);
+                };
+                v = 0.5 + 0.5 * invInf(t);
+                break;
+            }
+            case GeoType::Ray: {
+                auto invInf = [](double z) -> double {
+                    if (!std::isfinite(z)) return z > 0 ? 1.0 : 0.0;
+                    if (z >= 0) return z / (1 + z);
+                    return z / (1 - z);
+                };
+                v = std::min(1.0, invInf(std::max(0.0, t)));
+                break;
+            }
+            case GeoType::Circle: {
+                const double TAU = 6.283185307179586476925286766559;
+                v = std::max(0.0, std::min(TAU, t)) / TAU;
+                break;
+            }
+            case GeoType::Function: {
+                // 文档化近似：当前视图 x 域（GGB 上游路径域随视图）
+                const double lo = view.xmin(), hi = view.xmax();
+                v = (hi > lo) ? (std::max(lo, std::min(hi, t)) - lo) / (hi - lo) : 0;
+                break;
+            }
+            case GeoType::Polygon: {
+                const size_t cnt = static_cast<GeoPolygon *>(PP->path)->verts.size();
+                v = (cnt > 0) ? std::max(0.0, std::min((double)cnt, t)) / cnt : 0;
+                break;
+            }
+            default:
+                v = NAN;
+                break;
+            }
+            return v;
+        };
+        n->update();
+        made = std::move(n);
+        return true;
+    }
+    // ---- 1.6.10 表格/单元格族（上游 kernel/statistics/*）----
+    // 我方格模型 = 代数区 label=单元格地址的对象（SheetPanel 同源，内核
+    // IsCellLabel 物化语义已在）。单元格地址 = 大写字母列 + 数字行（A1；
+    // 排除 L 开头列表命名空间，同 IsCellLabel）。
+    auto cellOf = [&](const std::string &s, int &col, int &row) -> bool {
+        // 上游 GeoElementSpreadsheet 口径：列字母 1+ 位（A..Z, AA..），
+        // 行号纯数字；L 开头排除（列表命名空间 L1,L2…，同 IsCellLabel）
+        size_t i = 0;
+        while (i < s.size() && isalpha((unsigned char)s[i])) ++i;
+        if (i == 0 || i >= s.size() || s[0] == 'L') return false;
+        for (size_t d = i; d < s.size(); ++d) {
+            if (!isdigit((unsigned char)s[d])) return false;
+        }
+        col = 0;
+        for (size_t c = 0; c < i; ++c) col = col * 26 + (s[c] - 'A' + 1);
+        --col;
+        row = atoi(s.c_str() + i) - 1;
+        return true;
+    };
+    // Fill* 写格：上游 setSpreadsheetCell 换内容不换对象（依赖随动）。
+    // 我方格 = 普通内核对象：既有自由数值格原地改值（无 calc 闭包），
+    // 否则走 inputImpl（新建/替换——被依赖对象拒绝时保持上游口径报错）。
+    auto writeCell = [&](const std::string &label, double v) -> bool {
+        GeoElement *g = lookup(label);
+        if (g && g->type() == GeoType::Numeric) {
+            GeoNumeric *n = static_cast<GeoNumeric *>(g);
+            if (!n->calc) {
+                n->value = v;
+                return true;
+            }
+        }
+        inputImpl(label + "=" + std::to_string(v));
+        return lastError.empty();
+    };
+    auto cellColName = [](int col) {
+        std::string s;
+        while (col >= 0) { s.insert(s.begin(), (char)('A' + col % 26)); col = col / 26 - 1; }
+        return s;
+    };
+    // ColumnName[单元格标签]：上游 AlgoColumnName——从标签取列字母文本，
+    // 非单元格标签 → undefined
+    if (cmdLower == "columnname") {
+        if (a.size() != 1) {
+            lastError = "ColumnName 需要（单元格）";
+            made = nullptr;
+            return true;
+        }
+        int col, row;
+        auto tx = std::make_unique<GeoText>();
+        tx->cmdName = "ColumnName";
+        tx->cmdArgs = a;
+        if (!cellOf(a[0], col, row)) {
+            tx->text = "";   // 上游 setUndefined（空文本口径）
+        } else {
+            tx->text = cellColName(col);
+        }
+        made = std::move(tx);
+        return true;
+    }
+    // Cell[列, 行]：上游 AlgoCell——按地址查格对象，命中且类型一致 → 依随
+    // 副本；未命中/类型不符 → undefined（NaN 口径）
+    if (cmdLower == "cell") {
+        if (a.size() != 2) {
+            lastError = "Cell 需要（列, 行）";
+            made = nullptr;
+            return true;
+        }
+        double c = 0, r = 0;
+        if (!numArg(a[0], c) || !numArg(a[1], r)) {
+            lastError = "Cell 实参须为数值";
+            made = nullptr;
+            return true;
+        }
+        int col = (int)c - 1, row = (int)r - 1;
+        if (col < 0 || row < 0 || col > 1023 || row > 1000000) {
+            lastError = "Cell 地址越界";
+            made = nullptr;
+            return true;
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->cmdName = "Cell";
+        n->cmdArgs = a;
+        GeoElement *ref = lookup(cellColName(col) + std::to_string(row + 1));
+        if (ref && ref->type() == GeoType::Numeric) {
+            GeoNumeric *src = static_cast<GeoNumeric *>(ref);
+            n->calc = [src]() { return src->value; };
+            n->inputs = { src };
+        } else {
+            n->value = NAN;   // 上游 setUndefined 口径
+        }
+        made = std::move(n);
+        return true;
+    }
+    // CellRange[起点, 终点]：上游 AlgoCellRange——行主序扫描区域，命中格
+    // 的对象进列表（未命中跳过；上游 GeoListForCellRange 同款）。上游
+    // 2/3 参形态（第三参=类型字符串占位），本内核仅 2 参。
+    if (cmdLower == "cellrange") {
+        if (a.size() != 2) {
+            lastError = "CellRange 需要（起点单元格, 终点单元格）";
+            made = nullptr;
+            return true;
+        }
+        int c1, r1, c2, r2;
+        if (!cellOf(a[0], c1, r1) || !cellOf(a[1], c2, r2)) {
+            lastError = "CellRange 实参须为单元格标签（如 A1）";
+            made = nullptr;
+            return true;
+        }
+        auto L = std::make_unique<GeoList>();
+        L->cmdName = "CellRange";
+        L->cmdArgs = a;
+        const int minC = std::min(c1, c2), maxC = std::max(c1, c2);
+        const int minR = std::min(r1, r2), maxR = std::max(r1, r2);
+        for (int row = minR; row <= maxR; ++row) {
+            for (int col = minC; col <= maxC; ++col) {
+                GeoElement *g = lookup(cellColName(col) + std::to_string(row + 1));
+                if (g) L->values.push_back(static_cast<GeoNumeric *>(g)->value);
+            }
+        }
+        made = std::move(L);
+        return true;
+    }
+    // FillColumn[列号-1, 列表] / FillRow[行号-1, 列表]：上游 CmdFillColumn/
+    // CmdFillRow——把列表值写进单元格（地址 = 数值-1 索引）。写入 = 建
+    // GeoNumeric 对象（label=地址）——与 SheetPanel/自动物化同存储口径。
+    // 上游仅脚本上下文可用（info.isScripting），本内核无脚本上下文区分，
+    // 命令上下文同义放行（记档口径差异）。
+    if (cmdLower == "fillcolumn" || cmdLower == "fillrow") {
+        if (a.size() != 2) {
+            lastError = std::string("Fill") + (cmdLower == "fillcolumn" ? "Column" : "FillRow")
+                + " 需要（列/行, 列表）";
+            made = nullptr;
+            return true;
+        }
+        double idx = 0;
+        bool lit = false;
+        if (!numArg(a[0], idx)) {
+            lastError = "第一参数须为数值";
+            made = nullptr;
+            return true;
+        }
+        GeoList *L = listArg(a[1], lit);
+        if (!L) {
+            made = nullptr;
+            return true;
+        }
+        const int index = (int)idx - 1;
+        if (cmdLower == "fillcolumn") {
+            if (index < 0 || index > 1023) {
+                lastError = "FillColumn 列号越界";
+                made = nullptr;
+                return true;
+            }
+            for (size_t i = 0; i < L->values.size(); ++i) {
+                if (!writeCell(cellColName(index) + std::to_string(i + 1),
+                               L->values[i])) {
+                    lastError = "FillColumn 写入单元格失败: " + cellColName(index)
+                        + std::to_string(i + 1);
+                    made = nullptr;
+                    return true;
+                }
+            }
+        } else {
+            if (index < 0 || index > 1000000) {
+                lastError = "FillRow 行号越界";
+                made = nullptr;
+                return true;
+            }
+            for (size_t i = 0; i < L->values.size(); ++i) {
+                if (!writeCell(cellColName(i) + std::to_string(index + 1),
+                               L->values[i])) {
+                    lastError = "FillRow 写入单元格失败: " + cellColName(i)
+                        + std::to_string(index + 1);
+                    made = nullptr;
+                    return true;
+                }
+            }
+        }
+        return true;   // 无产物命令（写入单元格；上游返回列表本体供脚本语境）
+    }
+    // FillCells[区域, 填充值]：上游三形态（点列表区域逐行写 x/y、列表/矩阵
+    // 循环填充、单元格标签单格填充）。本内核实现单元格标签单格形态（相对
+    // 复制 RelativeCopy 的表达式相对偏移不落地，记档）。
+    if (cmdLower == "fillcells") {
+        if (a.size() != 2) {
+            lastError = "FillCells 需要（单元格, 填充值）";
+            made = nullptr;
+            return true;
+        }
+        int col, row;
+        if (cellOf(a[0], col, row)) {
+            bool lit = false;
+            GeoList *L = listArg(a[1], lit);
+            if (!L) { made = nullptr; return true; }
+            if (L->isMatrix) {
+                // 2D 填充：{{a,b},{c,d}} → B3.. 各行顺填
+                int rows = (int)L->values.size() / L->mcols;
+                for (int r = 0; r < rows; ++r) {
+                    for (int c = 0; c < L->mcols; ++c) {
+                        if (!writeCell(cellColName(col + c) + std::to_string(row + r + 1),
+                                   L->values[r * L->mcols + c])) {
+                            lastError = "FillCells 写入单元格失败";
+                            made = nullptr;
+                            return true;
+                        }
+                    }
+                }
+            } else {
+                // 1D 填充：行内从右往左（上游 i 从 size-1 递减）
+                for (int i = (int)L->values.size() - 1; i >= 0; --i) {
+                    if (!writeCell(cellColName(col + i) + std::to_string(row + 1),
+                                   L->values[i])) {
+                        lastError = "FillCells 写入单元格失败";
+                        made = nullptr;
+                        return true;
+                    }
+                }
+            }
+            return true;
+        }
+        lastError = "FillCells 第一参数须为单元格标签";
+        made = nullptr;
+        return true;
+    }
+    // AxisStepX / AxisStepY：上游 AlgoAxisStep——读视图网格距离。我方网格
+    // 步长恒 1（appendGrid unit 自适应但网格距离口径=1 单位），返回 1。
+    if (cmdLower == "axisstepx" || cmdLower == "axisstepy") {
+        if (!a.empty()) {
+            lastError = "AxisStep 需要（无参数）";
+            made = nullptr;
+            return true;
+        }
+        auto n = std::make_unique<GeoNumeric>();
+        n->cmdName = cmdLower == "axisstepx" ? "AxisStepX" : "AxisStepY";
+        n->value = 1.0;   // 我方网格步长口径（记档：上游读视图动态网格距离）
+        made = std::move(n);
+        return true;
+    }
+
     // ---- 1.6.9 离散几何族 · 子批二：数值/列表/三心与体育场 ----
     // CrossRatio / DivisorsList / Classes / Periods / Stadium / Trilinear /
     // TriangleCenter（ETC X1–X8）——上游逐条口径见 kernel/{advanced,
@@ -28829,6 +29796,8 @@ void Kernel::algebraRows(std::vector<AlgebraRow> &out) const
         case GeoType::Spline: r.type = "spline"; break;   // 159包 GGB对齐第三批
         case GeoType::BezierCurve: r.type = "beziercurve"; break;
         case GeoType::Boolean: r.type = "boolean"; break;   // 160包 GGB对齐第四批
+        case GeoType::Button: r.type = "button"; break;      // 1.6.10 控件族
+        case GeoType::InputBox: r.type = "inputbox"; break;  // 1.6.10 控件族
         case GeoType::Curve3: r.type = "curve3"; break;   // 1.2.0.6
         case GeoType::Conic3: r.type = "conic"; break;
         case GeoType::Cone: r.type = "cone"; break;
@@ -28840,6 +29809,14 @@ void Kernel::algebraRows(std::vector<AlgebraRow> &out) const
         }
         }
         r.value = g->valueText();
+        // 1.6.10 InputBox 值列=绑定对象现值（现查 linkedGeo；上游
+        // InputBoxProcessor 同款——绑定对象的定义列显示其值）
+        if (g->type() == GeoType::InputBox) {
+            GeoInputBox *ib = static_cast<GeoInputBox *>(g.get());
+            if (!ib->linkedGeo.empty() && lookup(ib->linkedGeo)) {
+                r.value = lookup(ib->linkedGeo)->valueText();
+            }
+        }
         r.definition = g->definitionText();
         // 1.5.9 冒烟修复（一百九十九包）：行协议按 \n 分行——多行文本
         // （官方 &#10;）的真实换行会把一行从中间截断，解析端丢弃碎片
@@ -34466,6 +35443,82 @@ void Kernel::render(std::vector<DrawCmd> &out)
         switch (g->type()) {
         case GeoType::Point: {
             GeoPoint *p = static_cast<GeoPoint *>(g);
+            // 1.6.10 海龟：轨迹分段渲染（上游 DrawTurtle 的 PartialPath 口径：
+            // 颜色/粗细变化即分段，MultiSeg 段间不连线）+ 旋转龟形标志
+            GeoTurtle *T = dynamic_cast<GeoTurtle *>(p);
+            if (T) {
+                if (!T->segs.empty()) {
+                    // 按 (颜色, 粗细) 分组发帧（上游同口径：颜色/粗细变化开新段）
+                    std::vector<float> run;
+                    double lr = -1, lg = -1, lb = -1, lt = -1;
+                    for (const auto &sg : T->segs) {
+                        if (run.size() > 0
+                            && (sg[4] != lr || sg[5] != lg || sg[6] != lb || sg[7] != lt)) {
+                            if (run.size() >= 4) {
+                                DrawCmd ts;
+                                ts.op = DrawOp::MultiSeg;
+                                ts.color = "rgb(" + std::to_string((int)lr) + ","
+                                    + std::to_string((int)lg) + ","
+                                    + std::to_string((int)lb) + ")";
+                                ts.lineWidth = (float)lt;
+                                ts.pts = std::move(run);
+                                out.push_back(std::move(ts));
+                            }
+                            run.clear();
+                        }
+                        lr = sg[4]; lg = sg[5]; lb = sg[6]; lt = sg[7];
+                        run.push_back((float)view.px(sg[0]));
+                        run.push_back((float)view.py(sg[1]));
+                        run.push_back((float)view.px(sg[2]));
+                        run.push_back((float)view.py(sg[3]));
+                    }
+                    if (run.size() >= 4) {
+                        DrawCmd ts;
+                        ts.op = DrawOp::MultiSeg;
+                        ts.color = "rgb(" + std::to_string((int)lr) + ","
+                            + std::to_string((int)lg) + "," + std::to_string((int)lb) + ")";
+                        ts.lineWidth = (float)lt;
+                        ts.pts = std::move(run);
+                        out.push_back(std::move(ts));
+                    }
+                }
+                // 龟形标志（上游 DrawTurtle.updateTurtleShape 简化：三角形
+                // 指向当前朝向，NEUTRAL_900 色；端点画当前笔色小点）
+                {
+                    const double us = view.uiScale;
+                    const double cx = view.px(T->x), cy = view.py(T->y);
+                    const double r = 8.0 * us;
+                    const double ca = std::cos(T->turnAngle), sa = std::sin(T->turnAngle);
+                    DrawCmd body;
+                    body.op = DrawOp::MultiSeg;
+                    body.color = "rgb(25,25,25)";
+                    body.lineWidth = 2.0f * (float)us;
+                    body.pts = { (float)(cx + r * ca), (float)(cy - r * sa),
+                                 (float)(cx - r * 0.6 * ca + r * 0.5 * sa),
+                                 (float)(cy + r * 0.6 * sa + r * 0.5 * ca),
+                                 (float)(cx - r * 0.6 * ca - r * 0.5 * sa),
+                                 (float)(cy + r * 0.6 * sa - r * 0.5 * ca),
+                                 (float)(cx + r * ca), (float)(cy - r * sa) };
+                    out.push_back(body);
+                    DrawCmd dot;
+                    dot.op = DrawOp::FillCircle;
+                    dot.color = "rgb(" + std::to_string(T->penColor.r) + ","
+                        + std::to_string(T->penColor.g) + "," + std::to_string(T->penColor.b) + ")";
+                    dot.pts = { (float)cx, (float)cy, (float)(2.5 * us) };
+                    out.push_back(dot);
+                }
+                // 标签（同点口径）
+                {
+                    double us = view.uiScale;
+                    DrawCmd lb;
+                    lb.op = DrawOp::Text;
+                    lb.color = ObjectColor(T->color, darkTheme);
+                    lb.pts = { (float)(view.px(T->x) + 4 * us),
+                               (float)(view.py(T->y) - 10 * us) };
+                    if (LabelCmdText(T, T->label, lb.text)) out.push_back(lb);
+                }
+                break;
+            }
             if (p->is3D) break;   // 1.0.8.1 三维点只在 3D 视图绘制
             double cx = view.px(p->x), cy = view.py(p->y);
             if (cx < -20 || cx > view.width + 20 || cy < -20 || cy > view.height + 20) break;
@@ -34497,6 +35550,32 @@ void Kernel::render(std::vector<DrawCmd> &out)
             lb.color = ObjectColor(p->color, darkTheme);
             lb.pts = { (float)(cx + 4 * us), (float)(cy - 2 * p->pointSize * us - 2 * us) };
             if (LabelCmdText(p, p->label, lb.text)) out.push_back(lb);
+            break;
+        }
+        case GeoType::Button:
+        case GeoType::InputBox: {
+            // 1.6.10 交互控件：屏幕绝对坐标家具（上游 GeoButton furniture 口径：
+            // 不随视图变换）。矩形描边 + caption 居中；InputBox 值列由代数区
+            // 显示绑定对象现值（render 侧不画值文本，同上游 DrawInputBox 交互层）
+            GeoButton *B = static_cast<GeoButton *>(g);
+            const double x = B->screenX, y = B->screenY;
+            const double w = B->width, h = B->height;
+            DrawCmd rect;
+            rect.op = DrawOp::MultiSeg;
+            rect.color = ObjectColor(B->color, darkTheme);
+            rect.lineWidth = 1.5f;
+            rect.pts = { (float)x, (float)y, (float)(x + w), (float)y,
+                        (float)(x + w), (float)(y + h), (float)x, (float)(y + h),
+                        (float)x, (float)y };
+            out.push_back(rect);
+            if (!B->caption.empty()) {
+                DrawCmd cap;
+                cap.op = DrawOp::Text;
+                cap.color = darkTheme ? "#E8EAED" : "#1C1C1F";
+                cap.pts = { (float)(x + w / 2), (float)(y + h / 2) };
+                cap.text = B->caption;
+                out.push_back(cap);
+            }
             break;
         }
         case GeoType::Locus: {

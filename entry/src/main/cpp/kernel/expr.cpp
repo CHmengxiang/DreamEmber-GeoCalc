@@ -474,6 +474,19 @@ bool IsCommandCallName(const std::string &n)
         // 1.6.9 子批四：线段列表图论路径 + 区域求交
         "shortestdistance", "intersectpath", "intersectregion",
         "rigidpolygon",
+        // 1.6.10 海龟绘图族（上游 TABLE_SCRIPTING 7 名）
+        "turtle", "turtleforward", "turtleback", "turtleleft",
+        "turtleright", "turtleup", "turtledown",
+        // 1.6.10 表格/单元格族（上游 TABLE_SPREADSHEET 6 名；
+        // TableToChart 依赖 embed 架构剔除）
+        "cell", "cellrange", "fillcells", "fillcolumn", "fillrow",
+        "columnname", "axisstepx", "axisstepy",
+        // 1.6.10 交互控件族（上游 TABLE_SCRIPTING 3 名 + InputBox）
+        "button", "checkbox", "textfield",
+        // 1.6.10 金融族（上游 AlgoFinancial 4 名）
+        "futurevalue", "presentvalue", "payment", "rate",
+        // 1.6.10 其它族（Corner/CornerThreeD/DynamicCoordinates/PathParameter）
+        "corner", "cornerthreed", "dynamiccoordinates", "pathparameter",
         "if"   // 表达式级 If(条件,则,否则)：防快捷建点改写劫持（If(2>1,3)）
     };
     std::string low;

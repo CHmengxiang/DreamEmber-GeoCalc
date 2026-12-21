@@ -46,8 +46,9 @@ export default class EntryAbility extends UIAbility {
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onCreate');
   }
 
-  // 1.5.9 桌面形态判定（2in1/PC）：deviceType 小写比对 2in1 / pc。读取异常
-  // 一律按非桌面处理（维持 28vp 避让——手机/平板审核口径的保守默认）
+  // 1.5.9 桌面形态判定（2in1/PC）：deviceType 小写比对 2in1 / pc。KaihongOS
+  // deviceType 同为 pc（用户确认），一并归入桌面。读取异常一律按非桌面处理
+  // （维持 28vp 避让——手机/平板审核口径的保守默认）。
   private detectDesktop(): void {
     let desktop = false;
     let dt = '';
@@ -179,18 +180,33 @@ export default class EntryAbility extends UIAbility {
       }
       AppStorage.setOrCreate('ui.navPadVp', navVp);
       const desktop = AppStorage.get<boolean>('ui.desktop') === true;
-      mainWin.setWindowLayoutFullScreen(true).then(() => {
-        // 1.5.6 华为审核：折叠设备状态栏高度可能 <28vp（审核硬指标），取
-        // max(查询值, 28) 兜底——现代设备状态栏均 ≥28vp，不会误伤。
-        // 1.5.9 桌面形态（2in1/PC）无状态栏悬浮，跳过 28vp 下限只取查询值
-        AppStorage.setOrCreate('ui.statusTopVp', desktop ? statusVp : Math.max(statusVp, 28));
-        AppStorage.setOrCreate('ui.navBottomVp', 0);
-        this.applySystemBarTheme();
-      }).catch((_e: BusinessError) => {
-        AppStorage.setOrCreate('ui.statusTopVp', 0);
-        AppStorage.setOrCreate('ui.navBottomVp', navVp);
-        hilog.warn(DOMAIN, 'testTag', '%{public}s', 'layoutFullScreen failed, keep legacy avoid layout');
-      });
+      if (desktop) {
+        // 1.6.10 桌面形态（2in1/PC）：首次启动为最大化窗口（非全屏）——
+        // maximize(EXIT_IMMERSIVE)=最大化且退出全屏沉浸态，保留标题栏/任务栏
+        // 可见；避免 KaihongOS 类桌面任务栏顶层遮挡按钮。桌面无状态栏悬浮，
+        // statusTopVp 取查询值（约 0）、navBottomVp 归 0。
+        mainWin.maximize(window.MaximizePresentation.EXIT_IMMERSIVE).then(() => {
+          AppStorage.setOrCreate('ui.statusTopVp', statusVp);
+          AppStorage.setOrCreate('ui.navBottomVp', 0);
+          this.applySystemBarTheme();
+        }).catch((_e: BusinessError) => {
+          AppStorage.setOrCreate('ui.statusTopVp', 0);
+          AppStorage.setOrCreate('ui.navBottomVp', navVp);
+          hilog.warn(DOMAIN, 'testTag', '%{public}s', 'maximize failed, keep legacy avoid layout');
+        });
+      } else {
+        mainWin.setWindowLayoutFullScreen(true).then(() => {
+          // 1.5.6 华为审核：折叠设备状态栏高度可能 <28vp（审核硬指标），取
+          // max(查询值, 28) 兜底——现代设备状态栏均 ≥28vp，不会误伤。
+          AppStorage.setOrCreate('ui.statusTopVp', Math.max(statusVp, 28));
+          AppStorage.setOrCreate('ui.navBottomVp', 0);
+          this.applySystemBarTheme();
+        }).catch((_e: BusinessError) => {
+          AppStorage.setOrCreate('ui.statusTopVp', 0);
+          AppStorage.setOrCreate('ui.navBottomVp', navVp);
+          hilog.warn(DOMAIN, 'testTag', '%{public}s', 'layoutFullScreen failed, keep legacy avoid layout');
+        });
+      }
     } catch (err) {
       AppStorage.setOrCreate('ui.navBottomVp', 0);
       AppStorage.setOrCreate('ui.statusTopVp', 0);

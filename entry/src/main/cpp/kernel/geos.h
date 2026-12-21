@@ -13,7 +13,7 @@ namespace dreamember {
 
 enum class GeoType { Point, Segment, Line, Ray, Vector, Circle, Conic2, Polygon, Function, Numeric, Angle, List, Text,
                      Surface, Sphere, Cylinder, Line3, Plane, Circle3, Conic3, Cone, Solid, Curve3, Locus, Image,
-                     Sector, Spline, BezierCurve, Boolean };
+                     Sector, Spline, BezierCurve, Boolean, Button, InputBox };
 
 struct GeoColor {
     int r = 0, g = 0, b = 0;
@@ -165,6 +165,55 @@ public:
     std::string definitionText() const override;
 };
 
+// 1.6.10 海龟绘图（上游 GeoTurtle extends GeoPoint + DrawTurtle 分段绘制）：
+// 内核复刻 = GeoPoint 子类（位置即当前坐标）+ 命令序列驱动的线段缓冲。
+// 上游命令序列（FORWARD/TURN/SET_PEN/SET_COLOR/SET_THICKNESS）按序执行，
+// DrawState 按「颜色/粗细变化即分段」生成 PartialPath；本内核在 forward/
+// turn 时直接记录段（penDown 时），渲染按 (颜色, 粗细) 分组发 MultiSeg。
+// 命令序列不落盘（上游同款：GeoTurtle XML 仅存坐标形态，轨迹不随文件
+// 往返——记档口径）。代数区行类型按点（上游 GeoClass.TURTLE 无独立行
+// 类型，值列同点坐标）。
+class GeoTurtle : public GeoPoint {
+public:
+    GeoTurtle() {
+        color = {0x80, 0x80, 0x80};   // 上游 GeoGebraColorConstants.GRAY 口径
+        isTurtle = true;
+    }
+    bool isTurtle = true;             // 类型标记（派发/渲染/代数区分流）
+    // 海龟状态（上游 GeoTurtle 同名字段）
+    double turnAngle = 0.0;           // 当前朝向（弧度，相对 +x 轴）
+    bool penDown = true;              // 落笔
+    GeoColor penColor{0x19, 0x19, 0x19};  // 上游 NEUTRAL_900 近似
+    int penThickness = 1;             // 线宽（px，DrawTurtle stroke 口径）
+    // 已绘轨迹段（世界坐标）：x1,y1,x2,y2,r,g,b,thickness（上游 PartialPath
+    // 的颜色/粗细分段口径——颜色或粗细变化即开新段）
+    std::vector<std::array<double, 8>> segs;
+
+    void forward(double d)
+    {
+        const double nx = x + d * std::cos(turnAngle);
+        const double ny = y + d * std::sin(turnAngle);
+        if (penDown) {
+            segs.push_back({ x, y, nx, ny,
+                             (double)penColor.r, (double)penColor.g,
+                             (double)penColor.b, (double)penThickness });
+        }
+        x = nx;
+        y = ny;
+    }
+    void turn(double rad) { turnAngle += rad; }
+
+    void update() override { }
+    std::string valueText() const override
+    {
+        return "(" + FormatNum(x) + ", " + FormatNum(y) + ")";
+    }
+    std::string definitionText() const override
+    {
+        return "Turtle()";
+    }
+};
+
 // 159包 GGB 对齐第三批：样条/贝塞尔曲线（Spline(点列表[, degree])、
 // BezierCurve(P1,P2,P3,P4)）。几何 = 控制点序列（世界坐标随动），采样
 // 折线存 pts（渲染/拾取同 GeoLocus 口径）；采样闭包按现值重算。
@@ -184,6 +233,57 @@ public:
     void update() override { if (splineCalc) splineCalc(this); }
     std::string valueText() const override { return cmdDefText(); }
     std::string definitionText() const override { return cmdDefText(); }
+};
+
+// 1.6.10 交互控件族（上游 GeoButton / GeoInputBox，TABLE_SCRIPTING）：
+// 屏幕绝对坐标的「家具」控件（上游 AbsoluteScreenLocateable+furniture：
+// 不随视图缩放/平移，坐标=画布像素）。上游 Button=40×30 像素矩形+caption，
+// 点击跑 click 脚本（我方无脚本引擎——交互层限制，对象与渲染先落地）；
+// InputBox=GeoButton 子类 + linkedGeo（绑定对象，值列显示其值文本）。
+// 堆叠口径同上游 CmdButton：y = 56 + 48×同族既有数量（insets 我方取 0）。
+class GeoButton : public GeoElement {
+public:
+    explicit GeoButton(GeoType t = GeoType::Button) : GeoElement(t) {
+        color = {0x1C, 0x1C, 0x1F};
+        width = 40.0;
+        height = 30.0;
+    }
+    double screenX = 12, screenY = 56;   // 屏幕绝对坐标（px）
+    double width = 40, height = 30;      // 上游默认 40×30
+    std::string caption;                 // Button[caption] / 空
+
+    void update() override {}
+    std::string valueText() const override { return ""; }   // 上游 toValueString=""
+    std::string definitionText() const override
+    {
+        if (caption.empty()) return "Button()";
+        std::string d = "Button(\"";
+        for (char c : caption) {
+            if (c == 34 || c == 92) d += (char)92;   // 转义引号/反斜杠
+            d += c;
+        }
+        return d + "\")";
+    }
+};
+
+// 上游 GeoInputBox extends GeoButton：linkedGeo 非空时绑定对象（上游
+// InputBoxProcessor 同款——输入回写 linkedGeo，值列显示其值文本）。上游
+// isGeoLinkable 拒图片/按钮/布尔与命令产物——我方 linkedGeo 由命令实参
+// 给定，不重复校验（记档）。画布内编辑（上游 DrawInputBox/SymbolicEditor）
+// 为交互层能力，我方先落对象与渲染（记档）。
+class GeoInputBox : public GeoButton {
+public:
+    GeoInputBox() : GeoButton(GeoType::InputBox) {}
+    std::string linkedGeo;   // 绑定对象标签（空=自由文本框，上游空=GeoText""）
+
+    void update() override {}
+    // 值列=绑定对象现值（app.cpp algebraRows 对 InputBox 行现查 linkedGeo）
+    std::string valueText() const override { return ""; }
+    std::string definitionText() const override
+    {
+        if (!linkedGeo.empty()) return "Textfield(" + linkedGeo + ")";
+        return "Textfield()";
+    }
 };
 
 // 158包 GGB 对齐：扇形/弧/半圆（Sector(圆心, 点1, 点2[, filled])、
