@@ -1,24 +1,29 @@
 # DreamEmber GeoCalc (梦烬几何)
 
-> A native OpenHarmony geometry & algebra graphing calculator — construction, function graphs, sliders, spreadsheet, CAS. Fully offline.
+> A native OpenHarmony interactive math tool: dynamic geometry, function graphs, CAS, discrete geometry, turtle graphics, spreadsheet and widgets. Fully offline.
 
-**DreamEmber GeoCalc** is built with pure-native ArkTS plus an NAPI C++ kernel (no Web components in core features). It works entirely offline, requests no permissions and collects no data.
+**DreamEmber GeoCalc** is built with pure-native ArkTS plus an NAPI C++ kernel (no Web components in core features). It works entirely offline, requests no permissions and collects no data — files stay on device.
 
 ## Features
 
-- **Geometric construction**: points, segments, lines, rays, circles, polygons, angles, tangents, midpoints, intersections, perpendiculars, perpendicular/angle bisectors, vectors; transformations (rotation, dilation, translation); measure length, distance, area, perimeter, slope and angle;
-- **Algebra view**: all objects listed with inline rename / revalue / redefine, live-linked to the canvas;
-- **Functions & commands**: built-in math symbol keyboard, incremental command completion; derivative, integral, root and extremum computed exactly by the local CAS engine; formulas rendered with professional LaTeX typesetting (open-source [RaTeX](https://github.com/erweixin/RaTeX) engine + self-developed linear→LaTeX converter, KaTeX glyph outlines embedded, fully offline);
-- **Sliders**: parametrize values, drag to update graphics in real time, four fields edited inline;
-- **Spreadsheet**: cell-by-cell editing, submit to create objects, linked with the data view;
-- **Dual layout**: single-hand portrait on phones; three-pane docked layout on tablets / 2-in-1 with freely resizable windows; formula font size scales up automatically in wide windows;
+- **Dynamic geometry**: points, segments, lines, rays, circles, polygons, angles, tangents, midpoints, intersections, perpendiculars, perpendicular/angle bisectors, vectors; transformations (rotation, dilation, translation); measure length, distance, area, perimeter, slope and angle;
+- **3D view**: points, lines, planes, spheres, surfaces (parametric/implicit), intersections and sections, 3D spin with perspective toggle;
+- **Functions & calculus**: function graphs, slider-linked, point-by-point evaluation; derivative, integral, limits, Taylor series, ODE numerical solutions and special functions (gamma, beta, zeta, Lambert W…) computed exactly by the local CAS engine;
+- **Solving & CAS**: equation/system solving, factorization, expansion, simplification, trig simplification, linear algebra (eigenvalues/eigenvectors, LU/QR/SVD, Jordan form), Gröbner bases, Laplace transforms;
+- **Discrete geometry**: convex hull, Voronoi diagram, Delaunay triangulation, minimum spanning tree, traveling salesman, triangle centers (incenter/centroid/circumcenter/orthocenter…), shortest path, region sections, rigid polygons;
+- **Turtle graphics**: create turtle, forward, back, turn left/right, pen up/down, color-segmented trails with a turtle marker;
+- **Spreadsheet & cells**: cell values, ranges, column/row fill, column names, linked with the data view;
+- **Widgets**: buttons, checkboxes (control object visibility), input boxes (bound object values);
+- **Financial functions**: future value, present value, payment, rate (Excel conventions);
+- **Algebra view**: all objects listed with inline rename / revalue / redefine, live-linked to the canvas; built-in math symbol keyboard with LaTeX typesetting and incremental command completion;
+- **Dual layout**: single-hand portrait on phones; three-pane docked layout on tablets / 2-in-1; **2-in-1 / PC devices launch maximized (not fullscreen)**, keeping the taskbar visible;
 - **Dark / light mode** follows the system;
-- **Fully offline**: no ads, no account, no network, no data collection — files stay on device.
+- **Fully offline**: no ads, no account, no network, no data collection.
 
 ## Requirements
 
-- OpenHarmony SDK **API 23**
-- Device types: `default` (phone/tablet) and `2in1` (free-window wide layout)
+- OpenHarmony 6.1+ (API 23)
+- Device types: `phone`, `tablet` and `2in1`
 
 ## Build from source
 
